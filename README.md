@@ -10,6 +10,8 @@ Omni Messenger (omnimsg): a minimal, serverless, cross-platform LAN messenger.
 Features:
   - text chat (UDP broadcast within the same subnet)
   - file transfer (offered over UDP, downloaded over TCP, pull model)
+  - Japanese text in nicknames, chat and file names (Shift_JIS on
+    the wire; see docs/protocol.md)
   - no server required
   - builds on:
       * Windows
@@ -47,6 +49,12 @@ Interactive commands:
 On X68000, /send serves one receiver: the TCP listener starts first,
 the offer is broadcast second, and the wait for a receiver is bounded
 (60 seconds, using poll()).
+
+Japanese text: nicknames, messages and file names travel as
+Shift_JIS. X68000 and a Japanese Windows console (CP932) use that
+as-is; the macOS/Linux builds convert between the UTF-8 terminal
+and Shift_JIS automatically. Characters outside Shift_JIS cannot
+be sent.
 Download
 --------
 - [omnimsg.exe (windows)](https://raw.githubusercontent.com/renatus-novus-x/omnimsg/main/bin/omnimsg.exe)

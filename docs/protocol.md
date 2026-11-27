@@ -10,19 +10,37 @@ below (merged from the ChatGPT-developed file-transfer tree on
 - Default UDP port: 24250.
 - Default broadcast address: 255.255.255.255.
 
-Packet format (ASCII text, one packet per message):
+Packet format (text, one packet per message):
 
 ```
 OM1|<nick>|<text>
 ```
 
-- `<nick>`: 1-31 characters, must not contain `|` or control
+- `<nick>`: 1-31 bytes in Shift_JIS, must not contain `|` or control
   characters. Enforced by the client when parsing `--nick`.
-- `<text>`: message body. CR and LF characters are stripped by the
+- `<text>`: message body (Shift_JIS). CR and LF characters are stripped by the
   sender. May contain `|` (only the first two separators are parsed).
 - Receivers must ignore packets that do not start with `OM1|` or have
   no second separator, and must not assume the packet is NUL
   terminated on the wire (length is the UDP datagram length).
+
+## Text encoding
+
+- All text on the wire (nicknames, chat text, file names) is
+  **Shift_JIS**. This is the native console encoding on X68000
+  (Human68k) and on a Japanese Windows console (code page 932).
+  macOS and Linux terminals are UTF-8, so those builds convert
+  between UTF-8 and Shift_JIS at the console boundary (iconv, in
+  `src/net_compat.h`). Characters that Shift_JIS cannot represent
+  are replaced with `?` on POSIX hosts.
+- Field separators are `|` bytes **at Shift_JIS character
+  boundaries**. The trail byte of a 2-byte character can itself
+  be 0x7C (`|`) or 0x5C (`\`), so parsers and file-name handling
+  must walk text character by character (`src/sjis.h`) and never
+  search for separators byte by byte. A `|` inside a 2-byte
+  character is data, not a separator.
+- The file name in the OM2D response header is Shift_JIS, like
+  the name in the offer packet.
 
 ## Endianness rules
 
