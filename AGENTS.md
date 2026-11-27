@@ -33,7 +33,13 @@ Do not design in a way that blocks future Apple Silicon or other CPUs.
 - Few external dependencies. Respect X68000 CPU speed and memory.
 - Console application for now. UI text, help, comments, README and
   docs are in English.
-- Out of scope for now: DM, encryption, GUI, Japanese text handling.
+- Text on the wire (nicknames, chat, file names) is Shift_JIS; the
+  X68000 and Japanese Windows consoles use it natively, POSIX hosts
+  convert to/from the UTF-8 terminal in `src/net_compat.h`. Field
+  splitting and file-name handling must be Shift_JIS aware
+  (`src/sjis.h`): 0x5C and 0x7C can be trail bytes, never treat
+  them as separators byte-wise.
+- Out of scope for now: DM, encryption, GUI.
 - No router traversal / NAT traversal. Same LAN only.
 
 ## Endianness and alignment (critical)
@@ -89,6 +95,9 @@ make -f Makefile.x68k        # produces omnimsg.x
 ```sh
 cc -std=c99 -Wall -Wextra -Isrc tests/test_serialize.c -o test_serialize
 ./test_serialize
+
+cc -std=c99 -Wall -Wextra -Isrc tests/test_sjis.c -o test_sjis
+./test_sjis
 
 # TCP file transfer end-to-end over loopback (run in a scratch dir):
 cc -std=c99 -Wall -Wextra -Isrc tests/test_filetransfer.c -o test_filetransfer

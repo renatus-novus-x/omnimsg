@@ -291,6 +291,70 @@ recv_<base>.prt; on Human68k the base is additionally capped so
 extension is capped at 3 characters. test_filetransfer updated
 and passing; all builds warning-free.
 
+## Update 2026-11-27 (later 5): Japanese text support (Shift_JIS)
+
+Direction decided with the user: Japanese support comes before
+any GUI work (the Human68k build stays a console application),
+and the wire encoding is Shift_JIS, not UTF-8, so the X68000
+needs no conversion. UI strings and docs stay in English.
+
+What changed:
+
+- New `src/sjis.h`: byte-level Shift_JIS helpers (lead/trail
+  classification, character length, delimiter search and field
+  measurement at character boundaries, text validation,
+  boundary-safe truncation).
+- `src/net_compat.h`: text conversion at the console boundary.
+  POSIX hosts convert UTF-8 <-> Shift_JIS with iconv (system C
+  library; macOS links libiconv via CMake). Unrepresentable
+  characters become '?', one per character. Windows (CP932
+  console) and X68000 are pass-through copies.
+- `src/omnimsg.c`: chat and offer parsers split fields at
+  Shift_JIS character boundaries (a 0x7C trail byte inside a
+  nickname or file name is no longer a separator); nickname
+  validation runs on the converted wire form; `make_safe_filename`
+  and `file_basename` copy 2-byte characters verbatim instead of
+  mangling trail bytes that look like '\\' or '|'; the Human68k
+  download-name caps truncate at character boundaries; the
+  key-by-key input path (Windows / X68000) accepts bytes >= 0x80
+  and backspace deletes a whole 2-byte character; offered file
+  names are converted local -> wire for the offer packet and the
+  OM2D header, and wire -> local on download. Offer parsing also
+  got slightly stricter: numeric fields longer than the parse
+  buffer are now rejected instead of truncated.
+- New `tests/test_sjis.c`: SJIS helpers, both parsers with names
+  containing 0x5C / 0x7C trail bytes, file-name handling, and the
+  POSIX conversion (round trip, '?' substitution, boundary-safe
+  truncation).
+
+Verification so far: Ubuntu CMake build warning-free;
+test_sjis, test_serialize, test_filetransfer all pass; X68000
+build warning-free (omnimsg.x 97,802 bytes, up from 96,234);
+MinGW cross-build clean; nickname validation smoke-tested on
+Ubuntu (a Japanese nickname containing '|' is rejected, a plain
+Japanese nickname passes). Real-machine and XEiJ verification of
+the Japanese paths, plus a new demo video, follow in the same
+round.
+
+Verification addendum (same day, evening): the Japanese paths
+were verified live on XEiJ (hfsnet 0.6.1) against the Mac and
+Windows builds over the home LAN. The guest received a Japanese
+chat message from a Mac peer nicknamed in Japanese and displayed
+both correctly; a file offered by the Windows build under the
+Japanese name (3000 bytes) was downloaded by the guest, saved
+under the SJIS-safe name with the Japanese part intact, and its
+SHA-256 matched the source. Two environment findings: (1) the
+rebuilt Mac binary lost its macOS firewall allowance (its
+signature changed), so inbound TCP to the Mac is silently
+dropped until the user re-allows it — the download was therefore
+served by the Windows build; the Mac build's offer itself was
+received and parsed correctly by the guest. (2) On this XEiJ
+setup, creating files through an absolute path (a:\hfsnet\...)
+fails with a write-protect error while relative paths work, so
+the guest hfsnet driver was installed with a relative folder
+argument (hfsnet\hfsnet.x hfsnet). A demo video of the session
+was recorded (omnimsg-demo-sjis-2026-11-27.mp4).
+
 ## Known issues / next steps
 
 1. X68000 verification on real hardware (X68000 XVI / Z) is still
@@ -309,3 +373,9 @@ and passing; all builds warning-free.
    Phase 3 in the handover.
 6. Run test_serialize and test_filetransfer on a big-endian host.
 7. macOS runtime verification.
+8. Japanese input on the X68000 depends on the environment's
+   front-end processor: the app accepts Shift_JIS bytes from the
+   keyboard path and displays received Japanese natively, but
+   the emulator bridges used for verification can only type
+   ASCII, so guest-typed Japanese is covered by unit tests
+   rather than emulator typing.
