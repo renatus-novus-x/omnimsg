@@ -78,8 +78,19 @@ static inline int sock_set_nonblock(sock_t s) {
   return (ioctlsocket(s, FIONBIO, &mode) == 0) ? 0 : -1;
 #else
   #if defined(__human68k__)
-    (void)s;
-    return 0; /* prefer SO_SOCKLENRECV polling */
+    /* This must really set SO_NONBLOCK, not be a no-op: with a
+       blocking socket, elf2x68k libsocket's sendto()/send() retries
+       forever when the driver reports an error (its
+       __socket_handle_send_result() returns "retry" for any socket
+       state other than SYN RECEIVED). If the network stack behind
+       the driver cannot send at all (e.g. the hfsnet host process is
+       down), one chat message hangs the whole application inside
+       sendto(). Verified on ix68k + hfsnet 2026-11-27: thousands of
+       retried SEND requests for a single message. With SO_NONBLOCK
+       set, the same failure returns EIO/EAGAIN immediately. */
+    int on = 1;
+    return setsockopt(s, SOL_SOCKET, SO_NONBLOCK,
+                      (const char *)&on, (socklen_t)sizeof(on)) == 0 ? 0 : -1;
   #else
     int flags = fcntl(s, F_GETFL, 0);
     if (flags < 0) {
@@ -90,6 +101,33 @@ static inline int sock_set_nonblock(sock_t s) {
     }
     return 0;
   #endif
+#endif
+}
+
+/* Force a socket back to blocking mode. Needed for accept()ed
+   sockets: on Winsock an accepted socket inherits the listening
+   socket's non-blocking state (POSIX accept() does not), which makes
+   the blocking sock_recv_all()/sock_send_all() fail immediately
+   with WSAEWOULDBLOCK. Found by real-machine testing on Windows
+   2026-11-27: the Mac client connected, the server accepted, and
+   then dropped the connection without sending the response header. */
+static inline int sock_set_block(sock_t s) {
+#if defined(_WIN32)
+  u_long mode = 0;
+  return (ioctlsocket(s, FIONBIO, &mode) == 0) ? 0 : -1;
+#elif defined(__human68k__)
+  int off = 0;
+  return setsockopt(s, SOL_SOCKET, SO_NONBLOCK,
+                    (const char *)&off, (socklen_t)sizeof(off)) == 0 ? 0 : -1;
+#else
+  int flags = fcntl(s, F_GETFL, 0);
+  if (flags < 0) {
+    return -1;
+  }
+  if (fcntl(s, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+    return -1;
+  }
+  return 0;
 #endif
 }
 
@@ -172,7 +210,11 @@ static inline const char *net_last_error_str(void) {
 #endif
 }
 
-/* ---------- 64-bit byte order helpers ---------- */
+/* ---------- 64-bit byte order helpers ----------
+   Named omni_* on purpose: some system headers (notably macOS
+   <sys/_endian.h>) define htonll/ntohll as macros, which breaks a
+   plain function definition with those names. The wire code itself
+   uses the byte-wise helpers in net_serialize.h. */
 
 static inline uint64_t bswap64_u(uint64_t x) {
   return ((x & 0x00000000000000FFULL) << 56) |
@@ -185,11 +227,11 @@ static inline uint64_t bswap64_u(uint64_t x) {
          ((x & 0xFF00000000000000ULL) >> 56);
 }
 
-static inline uint64_t htonll(uint64_t x) {
+static inline uint64_t omni_hton64(uint64_t x) {
   return (htonl(1) == 1) ? x : bswap64_u(x);
 }
 
-static inline uint64_t ntohll(uint64_t x) {
+static inline uint64_t omni_ntoh64(uint64_t x) {
   return (ntohl(1) == 1) ? x : bswap64_u(x);
 }
 

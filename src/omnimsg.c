@@ -783,6 +783,7 @@ static void tcp_server_poll_and_serve(void) {
       return;
     }
     printf("\n[info] file connection from %s\n", inet_ntoa(cli.sin_addr));
+    (void)sock_set_block(c); /* Winsock accept() inherits non-blocking */
     (void)serve_file_once(c);
     sock_close(c);
     printf("> ");
@@ -807,6 +808,7 @@ static void tcp_server_poll_and_serve(void) {
       return;
     }
     printf("\n[info] file connection from %s\n", inet_ntoa(cli.sin_addr));
+    (void)sock_set_block(c); /* Winsock accept() inherits non-blocking */
     (void)serve_file_once(c);
     sock_close(c);
     printf("> ");
@@ -892,6 +894,7 @@ static int x68k_wait_and_serve_once(sock_t udp_sock,
       return -1;
     }
     printf("[info] connected: %s\n", inet_ntoa(cli.sin_addr));
+    (void)sock_set_block(c);
     (void)serve_file_once(c);
     sock_close(c);
   }
