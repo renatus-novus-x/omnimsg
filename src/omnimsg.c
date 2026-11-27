@@ -8,9 +8,18 @@
     - Cross-platform: Windows / macOS / Linux / X68000 (elf2x68k + libsocket)
 
   Endianness:
-    - UDP control messages are ASCII.
+    - UDP control messages are text (see Encoding).
     - TCP transfer uses a small binary header in network byte order (big-endian),
       so Intel (little-endian) and 68000 (big-endian) interoperate.
+
+  Encoding:
+    - All text on the wire (nicknames, chat text, file names) is
+      Shift_JIS. The X68000 console and a Japanese Windows console
+      (CP932) use it natively; POSIX hosts convert between the
+      UTF-8 terminal and Shift_JIS in net_compat.h.
+    - Field splitting and file-name handling are Shift_JIS aware
+      (see sjis.h): 0x5C and 0x7C can appear as the trail byte of
+      a 2-byte character and must not be treated as separators.
 
   X68000 notes:
     - UDP receive is non-blocking using SO_SOCKLENRECV.
@@ -23,6 +32,7 @@
 
 #include "net_compat.h"
 #include "net_serialize.h"
+#include "sjis.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -120,7 +130,10 @@ static const char *prog_basename(const char *argv0) {
 
 static const char *file_basename(const char *path) {
   const char *base = path ? path : "file";
-  for (const char *p = base; p && *p; ++p) {
+  /* Shift_JIS aware: a '\\' byte can be the trail byte of a
+     2-byte character in the file name itself, so walk character
+     by character and only test bytes at character boundaries. */
+  for (const char *p = base; p && *p; p += sjis_char_len(p)) {
     if (*p == '/' || *p == '\\' || *p == ':') {
       base = p + 1;
     }
@@ -162,7 +175,7 @@ static int parse_ipv4(const char *s, uint32_t *out_addr_be) {
 }
 
 /* ---------------- chat protocol (Stage 1) ----------------
-   Packet: OM1|<nick>|<text>
+   Packet: OM1|<nick>|<text>   (nick and text are Shift_JIS)
 */
 
 static void format_chat_packet(char *out, int out_size,
@@ -204,7 +217,10 @@ static int parse_chat_packet(const char *pkt,
   }
 
   const char *p = pkt + 4;
-  const char *bar = strchr(p, '|');
+  /* The nickname is Shift_JIS: a '|' byte can be the trail byte
+     of a 2-byte character, so the separator must be searched at
+     character boundaries only. */
+  const char *bar = sjis_strchr(p, '|');
   if (!bar) {
     return -1;
   }
@@ -218,6 +234,7 @@ static int parse_chat_packet(const char *pkt,
   }
   memcpy(nick_out, p, (size_t)nlen);
   nick_out[nlen] = '\0';
+  sjis_truncate(nick_out, (size_t)(nick_out_size - 1));
 
   p = bar + 1;
   int tlen = (int)strlen(p);
@@ -226,11 +243,12 @@ static int parse_chat_packet(const char *pkt,
   }
   memcpy(text_out, p, (size_t)tlen);
   text_out[tlen] = '\0';
+  sjis_truncate(text_out, (size_t)(text_out_size - 1));
   return 0;
 }
 
 /* ---------------- file offer protocol (Stage 2) ----------------
-   UDP Offer (ASCII):
+   UDP Offer (text; nick and name are Shift_JIS):
      OM2O|<nick>|<id>|<tcp_port>|<name>|<size>
 
    TCP Request (binary):
@@ -276,15 +294,36 @@ static void make_safe_filename(const char *in, char *out, int out_size) {
     snprintf(out, (size_t)out_size, "recv_file");
     return;
   }
-  for (int i = 0; in[i] && j < out_size - 1; i++) {
-    char c = in[i];
-    if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
-      c = '_';
+  /* Shift_JIS aware: 2-byte characters are copied verbatim. The
+     separator bytes this function replaces ('\\' 0x5C, '|' 0x7C)
+     can also appear as trail bytes, so sanitizing byte by byte
+     would corrupt names - e.g. the second byte of U+8868 (0x95
+     0x5C) would be replaced with '_'. Only single-byte characters
+     at character boundaries are tested. (On POSIX the input is
+     UTF-8; its multi-byte sequences never contain these ASCII
+     bytes, so the same walk is safe there too.) */
+  for (int i = 0; in[i] && j < out_size - 1;) {
+    int n = sjis_char_len(in + i);
+    if (n == 2) {
+      if (j + 2 > out_size - 1) {
+        break;
+      }
+      out[j++] = in[i];
+      out[j++] = in[i + 1];
+      i += 2;
+      continue;
     }
-    if ((unsigned char)c < 32) {
-      c = '_';
+    {
+      char c = in[i];
+      if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+        c = '_';
+      }
+      if ((unsigned char)c < 32) {
+        c = '_';
+      }
+      out[j++] = c;
+      i += 1;
     }
-    out[j++] = c;
   }
   out[j] = '\0';
   if (out[0] == '\0') {
@@ -354,6 +393,18 @@ static int offer_add_local(const char *nick, const char *path, uint32_t id, uint
   return 0;
 }
 
+/* Copy src into dst, truncating at dst_size - 1 bytes. The cut
+   may split a character; callers that care follow up with
+   text_truncate_local() / sjis_truncate(). */
+static void copy_bounded(char *dst, int dst_size, const char *src) {
+  int n = (int)strlen(src);
+  if (n > dst_size - 1) {
+    n = dst_size - 1;
+  }
+  memcpy(dst, src, (size_t)n);
+  dst[n] = '\0';
+}
+
 static void offer_add_remote(const char *nick, struct in_addr host, uint32_t id, uint16_t tcp_port,
                              const char *name, uint64_t size) {
   offer_t *o;
@@ -374,8 +425,13 @@ static void offer_add_remote(const char *nick, struct in_addr host, uint32_t id,
   o->id = id;
   o->tcp_port = tcp_port;
   o->host = host;
-  snprintf(o->nick, sizeof(o->nick), "%s", nick ? nick : "anon");
-  snprintf(o->name, sizeof(o->name), "%s", name ? name : "file");
+  /* nick and name arrive in local encoding (converted by the
+     caller). If they have to be shortened, the cut must land on
+     a character boundary, never inside one. */
+  copy_bounded(o->nick, (int)sizeof(o->nick), nick ? nick : "anon");
+  text_truncate_local(o->nick, (int)sizeof(o->nick) - 1);
+  copy_bounded(o->name, (int)sizeof(o->name), name ? name : "file");
+  text_truncate_local(o->name, (int)sizeof(o->name) - 1);
   o->size = size;
 }
 
@@ -425,80 +481,72 @@ static int parse_offer_msg(const char *pkt,
     return -1;
   }
 
-  /* Split into 6 fields by '|' */
-  const char *p = pkt;
-  const char *fields[6] = {0};
-  int fi = 0;
+  /* Fields are separated by '|' at Shift_JIS character
+     boundaries. The nick and the file name may contain 2-byte
+     characters whose trail byte is 0x7C, so field boundaries are
+     measured with sjis_field_len(), never with a byte-wise scan.
+     Numeric fields must be non-empty, digits only, and in range;
+     anything else means a malformed (or hostile) packet. */
+  {
+    const char *f = pkt + 5;
+    const char *end = NULL;
+    int flen = 0;
+    char tmp[64];
 
-  /* field 0: OM2O */
-  fields[fi++] = p;
-  for (; *p && fi < 6; p++) {
-    if (*p == '|') {
-      fields[fi++] = p + 1;
+    /* nick */
+    flen = sjis_field_len(f, &end);
+    if (*end != '|' || flen <= 0) return -1;
+    if (flen >= nick_out_size) flen = nick_out_size - 1;
+    memcpy(nick_out, f, (size_t)flen);
+    nick_out[flen] = '\0';
+    sjis_truncate(nick_out, (size_t)(nick_out_size - 1));
+
+    /* id */
+    f = end + 1;
+    flen = sjis_field_len(f, &end);
+    if (*end != '|' || flen <= 0 || flen >= (int)sizeof(tmp)) return -1;
+    memcpy(tmp, f, (size_t)flen);
+    tmp[flen] = '\0';
+    for (int i = 0; i < flen; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
+    {
+      unsigned long v = strtoul(tmp, NULL, 10);
+      if (v == 0 || v > 0xFFFFFFFFUL) return -1;
+      *id_out = (uint32_t)v;
     }
+
+    /* tcp port */
+    f = end + 1;
+    flen = sjis_field_len(f, &end);
+    if (*end != '|' || flen <= 0 || flen >= (int)sizeof(tmp)) return -1;
+    memcpy(tmp, f, (size_t)flen);
+    tmp[flen] = '\0';
+    for (int i = 0; i < flen; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
+    {
+      unsigned long v = strtoul(tmp, NULL, 10);
+      if (v < 1 || v > 65535) return -1;
+      *tcp_port_out = (uint16_t)v;
+    }
+
+    /* name (control bytes are rejected; a byte < 32 can never be
+       a trail byte, so this byte-wise test is safe) */
+    f = end + 1;
+    flen = sjis_field_len(f, &end);
+    if (*end != '|' || flen <= 0) return -1;
+    for (int i = 0; i < flen; i++) { if ((unsigned char)f[i] < 32) return -1; }
+    if (flen >= name_out_size) flen = name_out_size - 1;
+    memcpy(name_out, f, (size_t)flen);
+    name_out[flen] = '\0';
+    sjis_truncate(name_out, (size_t)(name_out_size - 1));
+
+    /* size (last field; a further '|' ends it, as before) */
+    f = end + 1;
+    flen = sjis_field_len(f, &end);
+    if (flen <= 0 || flen >= (int)sizeof(tmp)) return -1;
+    memcpy(tmp, f, (size_t)flen);
+    tmp[flen] = '\0';
+    for (int i = 0; i < flen; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
+    *size_out = (uint64_t)strtoull(tmp, NULL, 10);
   }
-  if (fi < 6) {
-    return -1;
-  }
-
-  /* Extract each token by copying until next '|' */
-  const char *nick = fields[1];
-  const char *id   = fields[2];
-  const char *tp   = fields[3];
-  const char *name = fields[4];
-  const char *size = fields[5];
-
-  /* Copy nick */
-  int nlen = 0;
-  while (nick[nlen] && nick[nlen] != '|') nlen++;
-  if (nlen <= 0) return -1;
-  if (nlen >= nick_out_size) nlen = nick_out_size - 1;
-  memcpy(nick_out, nick, (size_t)nlen);
-  nick_out[nlen] = '\0';
-
-  /* Numeric fields must be non-empty, digits only, and in range.
-     Anything else means a malformed (or hostile) packet: reject it. */
-  char tmp[32];
-  int k = 0;
-  while (id[k] && id[k] != '|' && k < (int)sizeof(tmp) - 1) { tmp[k] = id[k]; k++; }
-  tmp[k] = '\0';
-  if (k == 0) return -1;
-  for (int i = 0; i < k; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
-  {
-    unsigned long v = strtoul(tmp, NULL, 10);
-    if (v == 0 || v > 0xFFFFFFFFUL) return -1;
-    *id_out = (uint32_t)v;
-  }
-
-  /* tcp port */
-  k = 0;
-  while (tp[k] && tp[k] != '|' && k < (int)sizeof(tmp) - 1) { tmp[k] = tp[k]; k++; }
-  tmp[k] = '\0';
-  if (k == 0) return -1;
-  for (int i = 0; i < k; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
-  {
-    unsigned long v = strtoul(tmp, NULL, 10);
-    if (v < 1 || v > 65535) return -1;
-    *tcp_port_out = (uint16_t)v;
-  }
-
-  /* name */
-  int mlen = 0;
-  while (name[mlen] && name[mlen] != '|') mlen++;
-  if (mlen <= 0) return -1;
-  for (int i = 0; i < mlen; i++) { if ((unsigned char)name[i] < 32) return -1; }
-  if (mlen >= name_out_size) mlen = name_out_size - 1;
-  memcpy(name_out, name, (size_t)mlen);
-  name_out[mlen] = '\0';
-
-  /* size */
-  char tmp64[64];
-  k = 0;
-  while (size[k] && size[k] != '|' && k < (int)sizeof(tmp64) - 1) { tmp64[k] = size[k]; k++; }
-  tmp64[k] = '\0';
-  if (k == 0) return -1;
-  for (int i = 0; i < k; i++) { if (tmp64[i] < '0' || tmp64[i] > '9') return -1; }
-  *size_out = (uint64_t)strtoull(tmp64, NULL, 10);
 
   return 0;
 }
