@@ -638,10 +638,40 @@ static int download_file(const offer_t *o) {
   make_safe_filename(name, safe, (int)sizeof(safe));
 
   /* Build the local names. Never overwrite an existing file: the
-     first choice is recv_<name>, then recv_<name>.1, recv_<name>.2,
-     ... The transfer goes to a temporary file (recv_<name>.part)
+     first choice is recv_<name>, then recv_<base>_1<ext>,
+     recv_<base>_2<ext>, ... The transfer goes to a temporary file
      first and is renamed only when it completes, so a failed
-     transfer never leaves a complete-looking file behind. */
+     transfer never leaves a complete-looking file behind.
+     The names must stay valid on Human68k too: a single dot, a
+     name part of at most 18 characters and an extension of at
+     most 3. Appending the counter or the temporary suffix after
+     the extension (recv_<name>.1 / recv_<name>.part) breaks that
+     rule whenever the offered name has an extension - verified
+     on XEiJ + hfsnet 2026-11-27, where creating
+     "recv_winfile.bin.part" failed outright. So the counter goes
+     before the extension and the temporary name is
+     recv_<base>.prt. */
+  char base[520];
+  char ext[64];
+  {
+    const char *dot = strrchr(safe, '.');
+    if (dot && dot != safe && (size_t)(dot - safe) < sizeof(base) &&
+        strlen(dot) < sizeof(ext)) {
+      memcpy(base, safe, (size_t)(dot - safe));
+      base[dot - safe] = '\0';
+      strcpy(ext, dot);
+    } else {
+      snprintf(base, sizeof(base), "%s", safe);
+      ext[0] = '\0';
+    }
+  }
+#if defined(__human68k__)
+  /* Keep "recv_" + base + "_99" within the 18-character name
+     limit, and the extension within 3 characters (plus the dot). */
+  if (strlen(base) > 10) base[10] = '\0';
+  if (strlen(ext) > 4) ext[4] = '\0';
+#endif
+
   char outname[600];
   {
     int n_try;
@@ -649,9 +679,9 @@ static int download_file(const offer_t *o) {
     for (n_try = 0; n_try < 100 && !found; n_try++) {
       FILE *probe;
       if (n_try == 0) {
-        snprintf(outname, sizeof(outname), "recv_%s", safe);
+        snprintf(outname, sizeof(outname), "recv_%s%s", base, ext);
       } else {
-        snprintf(outname, sizeof(outname), "recv_%s.%d", safe, n_try);
+        snprintf(outname, sizeof(outname), "recv_%s_%d%s", base, n_try, ext);
       }
       probe = fopen(outname, "rb");
       if (!probe) {
@@ -668,7 +698,7 @@ static int download_file(const offer_t *o) {
   }
 
   char partname[640];
-  snprintf(partname, sizeof(partname), "recv_%s.part", safe);
+  snprintf(partname, sizeof(partname), "recv_%s.prt", base);
 
   FILE *fp = fopen(partname, "wb");
   if (!fp) {

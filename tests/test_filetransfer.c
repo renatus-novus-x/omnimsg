@@ -155,7 +155,7 @@ int main(void) {
      first copy; it must land in recv_<base>_1<ext> with equal
      content. */
   CHECK(run_one_transfer("t_small.bin", "t_small.bin", 1024, 105,
-                         "recv_t_small.bin.1") == 0);
+                         "recv_t_small_1.bin") == 0);
   CHECK(files_equal("t_small.bin", "recv_t_small.bin") == 1);
 
   /* Case 6: a size mismatch between offer and response is rejected.
@@ -199,7 +199,7 @@ int main(void) {
     snprintf(o.name, sizeof(o.name), "%s", "t_mismatch.bin");
     o.size = 2048; /* the lie */
     remove("recv_t_mismatch.bin");
-    remove("recv_t_mismatch.bin.part");
+    remove("recv_t_mismatch.prt");
     CHECK(download_file(&o) != 0);
     FILE *probe = fopen("recv_t_mismatch.bin", "rb");
     CHECK(probe == NULL);
