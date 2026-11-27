@@ -1,4 +1,4 @@
-# Makefile - build for X68000 (elf2x68k toolchain + libsocket)
+# Makefile.x68k - build for X68000 (elf2x68k toolchain + libsocket)
 #
 # Requirements:
 #   - m68k-xelf-gcc in PATH
@@ -15,12 +15,15 @@ CC = m68k-xelf-gcc
 
 CFLAGS = -O2 -std=c99 -Wall -Wextra
 SRCS = src/omnimsg.c
+HDRS = src/net_compat.h src/net_serialize.h
 LIBS = -lsocket
 
 all: $(TARGET).x
 
-$(TARGET).x: $(SRCS)
+$(TARGET).x: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LIBS)
 
 clean:
-	rm -f $(TARGET).x
+	rm -f $(TARGET).x $(TARGET).x.elf
+
+.PHONY: all clean

@@ -7,9 +7,9 @@ Omni Messenger
 
 Omni Messenger (omnimsg): a minimal, serverless, cross-platform LAN messenger.
 
-Stage 1 (this repo):
-  - text chat only (UDP broadcast within the same subnet)
-  - no file transfer yet
+Features:
+  - text chat (UDP broadcast within the same subnet)
+  - file transfer (offered over UDP, downloaded over TCP, pull model)
   - no server required
   - builds on:
       * Windows
@@ -30,11 +30,23 @@ Send one message and exit:
 Options:
 ```bash
   --nick <name>        nickname (default: anon)
-  --port <port>        UDP port (default: 24250)
+  --port <port>        UDP port (default: 24250, file TCP uses port+1)
   --broadcast <ip>     broadcast address (default: 255.255.255.255)
   --send <text>        send one message and exit
   --help               show help
 ```
+Interactive commands:
+```bash
+  /help                show help
+  /quit                exit
+  /send <path>         offer a file to everyone on the LAN
+  /files               list files offered by others
+  /get <id>            download an offered file (saved as recv_<name>,
+                       never overwriting an existing file)
+```
+On X68000, /send serves one receiver: the TCP listener starts first,
+the offer is broadcast second, and the wait for a receiver is bounded
+(60 seconds, using poll()).
 Download
 --------
 - [omnimsg.exe (windows)](https://raw.githubusercontent.com/renatus-novus-x/omnimsg/main/bin/omnimsg.exe)
@@ -51,12 +63,22 @@ Windows / macOS / Linux:
 ```
 X68000 (elf2x68k):
 ```bash
-  make
+  make -f Makefile.x68k
 ```
 Notes (X68000)
 --------------
-- poll() is planned but not yet available. Receive is implemented as non-blocking by
-  checking how many bytes are waiting in the receive buffer (SO_SOCKLENRECV).
-- Interactive input is currently blocking on X68000, so incoming messages are printed
-  after you press Enter. Once poll() exists, stdin+socket can be multiplexed cleanly.
+- Receive is implemented as non-blocking by checking how many bytes are waiting
+  in the receive buffer (SO_SOCKLENRECV).
+- Keyboard input is non-blocking (IOCS _B_KEYSNS/_B_KEYINP), so incoming messages
+  are displayed while you type; your partially typed line is redrawn afterwards.
+  (Runtime verification on X68000 is still pending; see docs/development.md.)
+- The current elf2x68k libsocket does provide poll(): /send uses it to wait
+  for a receiver on the listen socket. On POSIX the main loop also waits
+  with poll() (stdin + UDP + TCP listen).
 - Sleeping uses IOCS _ONTIME via TRAP #15 to obtain a 1/100-second tick, then busy-waits.
+
+Documentation
+-------------
+- docs/protocol.md - wire protocol
+- docs/development.md - implementation status, known issues, test results
+- AGENTS.md - project rules for contributors and AI assistants

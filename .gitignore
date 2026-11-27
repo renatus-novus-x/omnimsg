@@ -33,6 +33,10 @@ build/
 *.opendb
 *.o
 build
+build-win/
+omnimsg.x
+omnimsg.x.elf
+/test_serialize
 #bin/
 
 #Xcode files
