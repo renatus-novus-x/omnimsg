@@ -461,13 +461,17 @@ static int udp_send_offer(sock_t udp_sock, const struct sockaddr_in *dest,
                           const char *nick, uint32_t id, uint16_t tcp_port,
                           const char *name, uint64_t size) {
   char msg[MAX_PKT];
+  char name_wire[MAX_TEXT];
+  /* nick arrives in wire format; the file name arrives in local
+     encoding and is converted to Shift_JIS for the packet. */
+  text_local_to_wire(name ? name : "file", name_wire, (int)sizeof(name_wire));
   snprintf(msg, sizeof(msg), "OM2O|%s|%u|%u|%s|%llu",
            nick ? nick : "anon",
            (unsigned)id,
            (unsigned)tcp_port,
-           name ? name : "file",
+           name_wire,
            (unsigned long long)size);
-  return (int)sendto(udp_sock, msg, (size_t)strlen(msg), 0,
+  return (int)sendto(udp_sock, msg, (int)strlen(msg), 0,
                      (const struct sockaddr *)dest, (socklen_t)sizeof(*dest));
 }
 
@@ -572,7 +576,10 @@ static int serve_file_once(sock_t client) {
     return -1;
   }
 
-  uint16_t name_len = (uint16_t)strlen(o->name);
+  /* The name travels in Shift_JIS; o->name is in local encoding. */
+  char name_wire[MAX_TEXT];
+  text_local_to_wire(o->name, name_wire, (int)sizeof(name_wire));
+  uint16_t name_len = (uint16_t)strlen(name_wire);
 
   /* Response header, encoded byte by byte (alignment-safe). */
   uint8_t hdr[18];
@@ -585,7 +592,7 @@ static int serve_file_once(sock_t client) {
     fclose(fp);
     return -1;
   }
-  if (sock_send_all(client, o->name, (int)name_len) < 0) {
+  if (sock_send_all(client, name_wire, (int)name_len) < 0) {
     fclose(fp);
     return -1;
   }
@@ -673,14 +680,19 @@ static int download_file(const offer_t *o) {
     return -1;
   }
 
-  char name[513];
-  memset(name, 0, sizeof(name));
-  if (sock_recv_all(s, name, (int)nlen) < 0) {
+  char name_wire[513];
+  memset(name_wire, 0, sizeof(name_wire));
+  if (sock_recv_all(s, name_wire, (int)nlen) < 0) {
     printf("[error] name recv failed\n> ");
     sock_close(s);
     return -1;
   }
-  name[nlen] = '\0';
+  name_wire[nlen] = '\0';
+
+  /* The name arrives in Shift_JIS; from here on it is a local
+     file name and is handled in the local encoding. */
+  char name[MAX_TEXT * 2];
+  text_wire_to_local(name_wire, name, (int)sizeof(name));
 
   char safe[520];
   make_safe_filename(name, safe, (int)sizeof(safe));
@@ -715,9 +727,11 @@ static int download_file(const offer_t *o) {
   }
 #if defined(__human68k__)
   /* Keep "recv_" + base + "_99" within the 18-character name
-     limit, and the extension within 3 characters (plus the dot). */
-  if (strlen(base) > 10) base[10] = '\0';
-  if (strlen(ext) > 4) ext[4] = '\0';
+     limit, and the extension within 3 characters (plus the dot).
+     Truncate at a character boundary: cutting a Shift_JIS name
+     at a fixed byte offset could split a 2-byte character. */
+  sjis_truncate(base, 10);
+  sjis_truncate(ext, 4);
 #endif
 
   char outname[600];
@@ -1218,14 +1232,17 @@ static void handle_user_line(sock_t udp_sock,
     return;
   }
 
-  /* Normal chat message */
+  /* Normal chat message. The line is in local encoding; the
+     packet carries Shift_JIS. my_nick is already wire format. */
   if (line[0] == '\0') {
     printf("> ");
     return;
   }
   char pkt[MAX_PKT];
-  format_chat_packet(pkt, (int)sizeof(pkt), my_nick, line);
-  (void)sendto(udp_sock, pkt, (size_t)strlen(pkt), 0,
+  char line_wire[MAX_TEXT];
+  text_local_to_wire(line, line_wire, (int)sizeof(line_wire));
+  format_chat_packet(pkt, (int)sizeof(pkt), my_nick, line_wire);
+  (void)sendto(udp_sock, pkt, (int)strlen(pkt), 0,
                (const struct sockaddr *)bcast_dest, (socklen_t)sizeof(*bcast_dest));
   printf("> ");
 }
@@ -1274,22 +1291,22 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  /* Nickname: 1..MAX_NICK-1 chars, no '|' (packet separator) and no
-     control characters. */
+  /* Nickname: converted to the wire format (Shift_JIS) once,
+     here. The limit is 1..MAX_NICK-1 bytes on the wire, with no
+     '|' at a character boundary (packet separator), no control
+     characters, and no broken 2-byte characters. A '|' that is
+     the trail byte of a 2-byte character is fine. */
+  static char nick_wire[MAX_NICK];
   {
-    size_t nl = strlen(nick);
-    size_t i;
-    if (nl == 0 || nl >= MAX_NICK) {
-      fprintf(stderr, "Invalid nickname (1-%d characters)\n", MAX_NICK - 1);
+    char nick_conv[MAX_NICK * 2];
+    text_local_to_wire(nick, nick_conv, (int)sizeof(nick_conv));
+    if (nick_conv[0] == '\0' || strlen(nick_conv) >= MAX_NICK ||
+        sjis_check_text(nick_conv, 1) != 0) {
+      fprintf(stderr, "Invalid nickname (1-%d bytes in Shift_JIS, no '|')\n",
+              MAX_NICK - 1);
       return 1;
     }
-    for (i = 0; i < nl; i++) {
-      unsigned char c = (unsigned char)nick[i];
-      if (c == '|' || c < 32 || c == 127) {
-        fprintf(stderr, "Invalid character in nickname\n");
-        return 1;
-      }
-    }
+    strcpy(nick_wire, nick_conv);
   }
 
   srand((unsigned)time(NULL));
@@ -1372,8 +1389,10 @@ int main(int argc, char **argv) {
   /* Send-once chat mode */
   if (send_once) {
     char pkt[MAX_PKT];
-    format_chat_packet(pkt, (int)sizeof(pkt), nick, send_once);
-    int sent = (int)sendto(sock, pkt, (size_t)strlen(pkt), 0,
+    char send_wire[MAX_TEXT];
+    text_local_to_wire(send_once, send_wire, (int)sizeof(send_wire));
+    format_chat_packet(pkt, (int)sizeof(pkt), nick_wire, send_wire);
+    int sent = (int)sendto(sock, pkt, (int)strlen(pkt), 0,
                            (struct sockaddr *)&dest, (socklen_t)sizeof(dest));
     if (sent < 0) {
       fprintf(stderr, "sendto() failed: %s\n", net_last_error_str());
@@ -1420,7 +1439,12 @@ int main(int argc, char **argv) {
       char from_text[MAX_TEXT];
       if (parse_chat_packet(buf, from_nick, (int)sizeof(from_nick),
                             from_text, (int)sizeof(from_text)) == 0) {
-        print_incoming(inet_ntoa(from.sin_addr), from_nick, from_text);
+        /* The packet text is Shift_JIS; display in local encoding. */
+        char nick_local[MAX_NICK * 2];
+        char text_local[MAX_TEXT * 2];
+        text_wire_to_local(from_nick, nick_local, (int)sizeof(nick_local));
+        text_wire_to_local(from_text, text_local, (int)sizeof(text_local));
+        print_incoming(inet_ntoa(from.sin_addr), nick_local, text_local);
         continue;
       }
 
@@ -1431,11 +1455,15 @@ int main(int argc, char **argv) {
       uint16_t otcp = 0;
       uint64_t osz = 0;
       if (parse_offer_msg(buf, onick, (int)sizeof(onick), &oid, &otcp, oname, (int)sizeof(oname), &osz) == 0) {
-        char notice[MAX_TEXT + 128];
-        offer_add_remote(onick, from.sin_addr, oid, otcp, oname, osz);
+        char notice[MAX_TEXT * 2 + 128];
+        char onick_local[MAX_NICK * 2];
+        char oname_local[MAX_TEXT * 2];
+        text_wire_to_local(onick, onick_local, (int)sizeof(onick_local));
+        text_wire_to_local(oname, oname_local, (int)sizeof(oname_local));
+        offer_add_remote(onick_local, from.sin_addr, oid, otcp, oname_local, osz);
         snprintf(notice, sizeof(notice),
                  "file offer from %s: id=%u %s (%llu bytes). Use /get %u",
-                 onick, (unsigned)oid, oname,
+                 onick_local, (unsigned)oid, oname_local,
                  (unsigned long long)osz, (unsigned)oid);
         print_incoming(inet_ntoa(from.sin_addr), NULL, notice);
         continue;
@@ -1467,7 +1495,7 @@ int main(int argc, char **argv) {
         if (strcmp(line, "/quit") == 0) {
           break;
         }
-        handle_user_line(sock, &dest, nick, tcp_port, line);
+        handle_user_line(sock, &dest, nick_wire, tcp_port, line);
       }
     }
 
