@@ -1,20 +1,28 @@
 /*
   omnimsg.c
-  Omni Messenger (omnimsg) - minimal serverless LAN messenger over UDP broadcast.
+  Omni Messenger (omnimsg) - minimal serverless LAN messenger.
 
-  Stage 1:
-    - text messages only
-    - broadcast to local subnet (no router traversal)
-    - Windows/macOS/Linux/X68000 (elf2x68k + libsocket)
+  Features:
+    - Chat: UDP broadcast within a subnet
+    - File transfer: TCP (announced over UDP)
+    - Cross-platform: Windows / macOS / Linux / X68000 (elf2x68k + libsocket)
+
+  Endianness:
+    - UDP control messages are ASCII.
+    - TCP transfer uses a small binary header in network byte order (big-endian),
+      so Intel (little-endian) and 68000 (big-endian) interoperate.
 
   X68000 notes:
-    - poll() is planned but not available yet.
-    - receive is non-blocking using SO_SOCKLENRECV (getsockopt).
-    - stdin input is blocking (baseline). Once poll() exists, multiplex stdin+socket.
-    - sleep uses IOCS _ONTIME (1/100 sec) via TRAP #15 (see user's platform.h style).
+    - UDP receive is non-blocking using SO_SOCKLENRECV.
+    - Keyboard input is non-blocking via IOCS _B_KEYSNS/_B_KEYINP.
+    - The current elf2x68k libsocket provides poll() (also for listen
+      sockets and stdin). /send waits for a receiver with poll() on the
+      listen socket instead of a blocking accept().
+    - sleep uses IOCS _ONTIME (1/100 sec) via TRAP #15, then busy-waits.
 */
 
 #include "net_compat.h"
+#include "net_serialize.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +34,8 @@
   #include <windows.h>
 #else
   #include <unistd.h>
+  #include <poll.h>
+  #include <signal.h>
   #if !defined(__human68k__)
     #include <fcntl.h>
   #endif
@@ -39,6 +49,23 @@
 #define MAX_NICK 32
 #define MAX_TEXT 512
 #define MAX_PKT  768
+#define MAX_OFFERS 32
+#define OM_MAX_PATH 260
+
+typedef struct {
+  int used;
+  int is_local; /* 1 if we can serve this file */
+  uint32_t id;
+  uint16_t tcp_port;
+  struct in_addr host;
+  char nick[MAX_NICK];
+  char name[MAX_TEXT];
+  char path[OM_MAX_PATH];
+  uint64_t size;
+} offer_t;
+
+static offer_t g_offers[MAX_OFFERS];
+static sock_t g_tcp_listen = INVALID_SOCKET;
 
 /* ---------------- timing / sleep ---------------- */
 
@@ -58,6 +85,7 @@ static inline uint32_t x68k_ontime_cs(void) {
 }
 #endif
 
+#if defined(_WIN32) || defined(__human68k__)
 static void tiny_sleep_ms(int ms) {
   if (ms <= 0) {
     return;
@@ -66,27 +94,21 @@ static void tiny_sleep_ms(int ms) {
   Sleep((DWORD)ms);
 #elif defined(__human68k__)
   /* Busy-wait using 1/100 sec tick. (10ms resolution) */
-  {
-    uint32_t start = x68k_ontime_cs();
-    uint32_t ticks = (uint32_t)((ms + 9) / 10); /* round up to centiseconds */
-    if (ticks == 0) {
-      ticks = 1;
-    }
-    while ((uint32_t)(x68k_ontime_cs() - start) < ticks) {
-      /* busy */
-    }
+  uint32_t start = x68k_ontime_cs();
+  uint32_t ticks = (uint32_t)((ms + 9) / 10); /* ceil(ms/10) */
+  if (ticks == 0) {
+    ticks = 1;
   }
-#else
-  usleep((useconds_t)(ms * 1000));
+  while ((uint32_t)(x68k_ontime_cs() - start) < ticks) {
+    /* busy */
+  }
 #endif
 }
+#endif /* _WIN32 || __human68k__ */
 
-/* ---------------- usage ---------------- */
-
+/* ---------------- argv[0] basename helpers ---------------- */
 
 static const char *prog_basename(const char *argv0) {
-  /* Extract filename from argv[0] which may be a full path.
-     Handles '/', '\', and drive separators like 'A:'. */
   const char *base = argv0 ? argv0 : "omnimsg";
   for (const char *p = base; p && *p; ++p) {
     if (*p == '/' || *p == '\\' || *p == ':') {
@@ -96,41 +118,55 @@ static const char *prog_basename(const char *argv0) {
   return (base && *base) ? base : "omnimsg";
 }
 
+static const char *file_basename(const char *path) {
+  const char *base = path ? path : "file";
+  for (const char *p = base; p && *p; ++p) {
+    if (*p == '/' || *p == '\\' || *p == ':') {
+      base = p + 1;
+    }
+  }
+  return (base && *base) ? base : "file";
+}
+
 static void usage(const char *prog) {
   const char *app = prog_basename(prog);
   fprintf(stderr,
-    "Omni Messenger (omnimsg) - minimal serverless LAN chat\n\n"
+    "Omni Messenger (omnimsg) - serverless LAN chat + file transfer\n\n"
     "Usage: %s [options]\n\n"
     "Options:\n"
     "  --nick <name>        nickname (default: anon)\n"
     "  --port <port>        UDP port (default: 24250)\n"
     "  --broadcast <ip>     broadcast IP (default: 255.255.255.255)\n"
-    "  --send <text>        send one message and exit\n"
-    "  --help               show this help\n",
+    "  --send <text>        send one chat message and exit\n"
+    "  --help               show this help\n\n"
+    "Interactive commands:\n"
+    "  /quit\n"
+    "  /help\n"
+    "  /files\n"
+    "  /send <path>         broadcast file offer (TCP on UDP+1)\n"
+    "  /get <id>            download offered file\n",
     app);
 }
 
 static int parse_ipv4(const char *s, uint32_t *out_addr_be) {
+  /* inet_addr() returns INADDR_NONE on failure, but 255.255.255.255 is also INADDR_NONE. */
   if (!s || !out_addr_be) {
     return -1;
   }
-  /* inet_addr() returns INADDR_NONE on failure, but 255.255.255.255 is also INADDR_NONE. */
-  {
-    uint32_t a = (uint32_t)inet_addr(s);
-    if (a == (uint32_t)INADDR_NONE && strcmp(s, "255.255.255.255") != 0) {
-      return -1;
-    }
-    *out_addr_be = a;
-    return 0;
+  uint32_t a = (uint32_t)inet_addr(s);
+  if (a == (uint32_t)INADDR_NONE && strcmp(s, "255.255.255.255") != 0) {
+    return -1;
   }
+  *out_addr_be = a;
+  return 0;
 }
 
-/* ---------------- protocol (Stage 1) ----------------
+/* ---------------- chat protocol (Stage 1) ----------------
    Packet: OM1|<nick>|<text>
 */
 
-static void format_packet(char *out, int out_size,
-                          const char *nick, const char *text) {
+static void format_chat_packet(char *out, int out_size,
+                               const char *nick, const char *text) {
   if (!out || out_size <= 0) {
     return;
   }
@@ -140,25 +176,23 @@ static void format_packet(char *out, int out_size,
   if (!text) {
     text = "";
   }
-
-  {
-    char tmp[MAX_TEXT];
-    int j = 0;
-    for (int i = 0; text[i] && j < (int)sizeof(tmp) - 1; i++) {
-      char c = text[i];
-      if (c == '\r' || c == '\n') {
-        continue;
-      }
-      tmp[j++] = c;
+  /* Strip CR/LF from text. */
+  char tmp[MAX_TEXT];
+  int j = 0;
+  for (int i = 0; text[i] && j < (int)sizeof(tmp) - 1; i++) {
+    char c = text[i];
+    if (c == '\r' || c == '\n') {
+      continue;
     }
-    tmp[j] = '\0';
-    snprintf(out, (size_t)out_size, "OM1|%s|%s", nick, tmp);
+    tmp[j++] = c;
   }
+  tmp[j] = '\0';
+  snprintf(out, (size_t)out_size, "OM1|%s|%s", nick, tmp);
 }
 
-static int parse_packet(const char *pkt,
-                        char *nick_out, int nick_out_size,
-                        char *text_out, int text_out_size) {
+static int parse_chat_packet(const char *pkt,
+                             char *nick_out, int nick_out_size,
+                             char *text_out, int text_out_size) {
   if (!pkt || !nick_out || !text_out || nick_out_size <= 0 || text_out_size <= 0) {
     return -1;
   }
@@ -175,30 +209,749 @@ static int parse_packet(const char *pkt,
     return -1;
   }
 
-  {
-    int nlen = (int)(bar - p);
-    if (nlen <= 0) {
-      return -1;
-    }
-    if (nlen >= nick_out_size) {
-      nlen = nick_out_size - 1;
-    }
-    memcpy(nick_out, p, (size_t)nlen);
-    nick_out[nlen] = '\0';
+  int nlen = (int)(bar - p);
+  if (nlen <= 0) {
+    return -1;
   }
+  if (nlen >= nick_out_size) {
+    nlen = nick_out_size - 1;
+  }
+  memcpy(nick_out, p, (size_t)nlen);
+  nick_out[nlen] = '\0';
 
   p = bar + 1;
-  {
-    int tlen = (int)strlen(p);
-    if (tlen >= text_out_size) {
-      tlen = text_out_size - 1;
-    }
-    memcpy(text_out, p, (size_t)tlen);
-    text_out[tlen] = '\0';
+  int tlen = (int)strlen(p);
+  if (tlen >= text_out_size) {
+    tlen = text_out_size - 1;
   }
+  memcpy(text_out, p, (size_t)tlen);
+  text_out[tlen] = '\0';
+  return 0;
+}
+
+/* ---------------- file offer protocol (Stage 2) ----------------
+   UDP Offer (ASCII):
+     OM2O|<nick>|<id>|<tcp_port>|<name>|<size>
+
+   TCP Request (binary):
+     "OM2G" + u32(id_be)
+
+   TCP Response header (binary):
+     "OM2D" + u32(id_be) + u64(size_be) + u16(name_len_be) + name + data
+*/
+
+static uint32_t gen_xfer_id(void) {
+  uint32_t t = (uint32_t)time(NULL);
+  uint32_t r = (uint32_t)rand();
+  return (t ^ (r << 16) ^ (r >> 7)) | 1u;
+}
+
+/* Returns 0 on success and stores the size (which may legitimately
+   be 0 for an empty file), -1 if the file cannot be opened/measured. */
+static int get_file_size_bytes(const char *path, uint64_t *out_size) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp) {
+    return -1;
+  }
+  if (fseek(fp, 0, SEEK_END) != 0) {
+    fclose(fp);
+    return -1;
+  }
+  long sz = ftell(fp);
+  fclose(fp);
+  if (sz < 0) {
+    return -1;
+  }
+  *out_size = (uint64_t)(unsigned long)sz;
+  return 0;
+}
+
+static void make_safe_filename(const char *in, char *out, int out_size) {
+  int j = 0;
+  if (!out || out_size <= 0) {
+    return;
+  }
+  out[0] = '\0';
+  if (!in) {
+    snprintf(out, (size_t)out_size, "recv_file");
+    return;
+  }
+  for (int i = 0; in[i] && j < out_size - 1; i++) {
+    char c = in[i];
+    if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+      c = '_';
+    }
+    if ((unsigned char)c < 32) {
+      c = '_';
+    }
+    out[j++] = c;
+  }
+  out[j] = '\0';
+  if (out[0] == '\0') {
+    snprintf(out, (size_t)out_size, "recv_file");
+  }
+}
+
+/* Local offers are keyed by id alone. Remote offers are keyed by
+   (sender host, id): different hosts may use the same id, and an id
+   alone must never let a remote offer overwrite a local one. */
+static offer_t *offer_find_local(uint32_t id) {
+  for (int i = 0; i < MAX_OFFERS; i++) {
+    if (g_offers[i].used && g_offers[i].is_local && g_offers[i].id == id) {
+      return &g_offers[i];
+    }
+  }
+  return NULL;
+}
+
+static offer_t *offer_find_remote(struct in_addr host, uint32_t id) {
+  for (int i = 0; i < MAX_OFFERS; i++) {
+    if (g_offers[i].used && !g_offers[i].is_local &&
+        g_offers[i].id == id &&
+        g_offers[i].host.s_addr == host.s_addr) {
+      return &g_offers[i];
+    }
+  }
+  return NULL;
+}
+
+static offer_t *offer_alloc(void) {
+  for (int i = 0; i < MAX_OFFERS; i++) {
+    if (!g_offers[i].used) {
+      memset(&g_offers[i], 0, sizeof(g_offers[i]));
+      g_offers[i].used = 1;
+      return &g_offers[i];
+    }
+  }
+  return NULL;
+}
+
+static int offer_add_local(const char *nick, const char *path, uint32_t id, uint16_t tcp_port) {
+  uint64_t size = 0;
+  offer_t *o;
+  if (get_file_size_bytes(path, &size) != 0) {
+    return -1;
+  }
+  o = offer_find_local(id);
+  if (!o) {
+    o = offer_alloc();
+  }
+  if (!o) {
+    printf("\n[warn] offer table full\n> ");
+    return -1;
+  }
+  if (!path || strlen(path) >= sizeof(o->path)) {
+    return -1; /* path too long for the X68000-friendly limit */
+  }
+  o->is_local = 1;
+  o->id = id;
+  o->tcp_port = tcp_port;
+  o->host.s_addr = htonl(INADDR_ANY);
+  snprintf(o->nick, sizeof(o->nick), "%s", nick ? nick : "anon");
+  memcpy(o->path, path, strlen(path) + 1);
+  snprintf(o->name, sizeof(o->name), "%s", file_basename(path));
+  o->size = size;
+  return 0;
+}
+
+static void offer_add_remote(const char *nick, struct in_addr host, uint32_t id, uint16_t tcp_port,
+                             const char *name, uint64_t size) {
+  offer_t *o;
+  /* Our own broadcast offer loops back to us: it is already in the
+     table as a local offer and must not be duplicated/overwritten. */
+  if (offer_find_local(id)) {
+    return;
+  }
+  o = offer_find_remote(host, id);
+  if (!o) {
+    o = offer_alloc();
+  }
+  if (!o) {
+    printf("\n[warn] offer table full\n> ");
+    return;
+  }
+  o->is_local = 0;
+  o->id = id;
+  o->tcp_port = tcp_port;
+  o->host = host;
+  snprintf(o->nick, sizeof(o->nick), "%s", nick ? nick : "anon");
+  snprintf(o->name, sizeof(o->name), "%s", name ? name : "file");
+  o->size = size;
+}
+
+static void offers_list(void) {
+  int any = 0;
+  printf("\nKnown file offers:\n");
+  for (int i = 0; i < MAX_OFFERS; i++) {
+    if (!g_offers[i].used || g_offers[i].is_local) {
+      continue;
+    }
+    printf("  id=%u from %s@%s:%u  %s  (%llu bytes)\n",
+           (unsigned)g_offers[i].id,
+           g_offers[i].nick,
+           inet_ntoa(g_offers[i].host),
+           (unsigned)g_offers[i].tcp_port,
+           g_offers[i].name,
+           (unsigned long long)g_offers[i].size);
+    any = 1;
+  }
+  if (!any) {
+    printf("  (none)\n");
+  }
+  printf("> ");
+}
+
+static int udp_send_offer(sock_t udp_sock, const struct sockaddr_in *dest,
+                          const char *nick, uint32_t id, uint16_t tcp_port,
+                          const char *name, uint64_t size) {
+  char msg[MAX_PKT];
+  snprintf(msg, sizeof(msg), "OM2O|%s|%u|%u|%s|%llu",
+           nick ? nick : "anon",
+           (unsigned)id,
+           (unsigned)tcp_port,
+           name ? name : "file",
+           (unsigned long long)size);
+  return (int)sendto(udp_sock, msg, (size_t)strlen(msg), 0,
+                     (const struct sockaddr *)dest, (socklen_t)sizeof(*dest));
+}
+
+static int parse_offer_msg(const char *pkt,
+                           char *nick_out, int nick_out_size,
+                           uint32_t *id_out,
+                           uint16_t *tcp_port_out,
+                           char *name_out, int name_out_size,
+                           uint64_t *size_out) {
+  if (!pkt || strncmp(pkt, "OM2O|", 5) != 0) {
+    return -1;
+  }
+
+  /* Split into 6 fields by '|' */
+  const char *p = pkt;
+  const char *fields[6] = {0};
+  int fi = 0;
+
+  /* field 0: OM2O */
+  fields[fi++] = p;
+  for (; *p && fi < 6; p++) {
+    if (*p == '|') {
+      fields[fi++] = p + 1;
+    }
+  }
+  if (fi < 6) {
+    return -1;
+  }
+
+  /* Extract each token by copying until next '|' */
+  const char *nick = fields[1];
+  const char *id   = fields[2];
+  const char *tp   = fields[3];
+  const char *name = fields[4];
+  const char *size = fields[5];
+
+  /* Copy nick */
+  int nlen = 0;
+  while (nick[nlen] && nick[nlen] != '|') nlen++;
+  if (nlen <= 0) return -1;
+  if (nlen >= nick_out_size) nlen = nick_out_size - 1;
+  memcpy(nick_out, nick, (size_t)nlen);
+  nick_out[nlen] = '\0';
+
+  /* Numeric fields must be non-empty, digits only, and in range.
+     Anything else means a malformed (or hostile) packet: reject it. */
+  char tmp[32];
+  int k = 0;
+  while (id[k] && id[k] != '|' && k < (int)sizeof(tmp) - 1) { tmp[k] = id[k]; k++; }
+  tmp[k] = '\0';
+  if (k == 0) return -1;
+  for (int i = 0; i < k; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
+  {
+    unsigned long v = strtoul(tmp, NULL, 10);
+    if (v == 0 || v > 0xFFFFFFFFUL) return -1;
+    *id_out = (uint32_t)v;
+  }
+
+  /* tcp port */
+  k = 0;
+  while (tp[k] && tp[k] != '|' && k < (int)sizeof(tmp) - 1) { tmp[k] = tp[k]; k++; }
+  tmp[k] = '\0';
+  if (k == 0) return -1;
+  for (int i = 0; i < k; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
+  {
+    unsigned long v = strtoul(tmp, NULL, 10);
+    if (v < 1 || v > 65535) return -1;
+    *tcp_port_out = (uint16_t)v;
+  }
+
+  /* name */
+  int mlen = 0;
+  while (name[mlen] && name[mlen] != '|') mlen++;
+  if (mlen <= 0) return -1;
+  for (int i = 0; i < mlen; i++) { if ((unsigned char)name[i] < 32) return -1; }
+  if (mlen >= name_out_size) mlen = name_out_size - 1;
+  memcpy(name_out, name, (size_t)mlen);
+  name_out[mlen] = '\0';
+
+  /* size */
+  char tmp64[64];
+  k = 0;
+  while (size[k] && size[k] != '|' && k < (int)sizeof(tmp64) - 1) { tmp64[k] = size[k]; k++; }
+  tmp64[k] = '\0';
+  if (k == 0) return -1;
+  for (int i = 0; i < k; i++) { if (tmp64[i] < '0' || tmp64[i] > '9') return -1; }
+  *size_out = (uint64_t)strtoull(tmp64, NULL, 10);
 
   return 0;
 }
+
+static int serve_file_once(sock_t client) {
+  /* Request: "OM2G" + u32(id_be) */
+  uint8_t req[8];
+  if (sock_recv_all(client, req, (int)sizeof(req)) < 0) {
+    return -1;
+  }
+  if (memcmp(req, "OM2G", 4) != 0) {
+    return -1;
+  }
+  uint32_t id = read_be32(req + 4);
+
+  offer_t *o = offer_find_local(id);
+  if (!o) {
+    return -1;
+  }
+
+  FILE *fp = fopen(o->path, "rb");
+  if (!fp) {
+    return -1;
+  }
+
+  uint16_t name_len = (uint16_t)strlen(o->name);
+
+  /* Response header, encoded byte by byte (alignment-safe). */
+  uint8_t hdr[18];
+  memcpy(hdr + 0, "OM2D", 4);
+  write_be32(hdr + 4, o->id);
+  write_be64(hdr + 8, o->size);
+  write_be16(hdr + 16, name_len);
+
+  if (sock_send_all(client, hdr, (int)sizeof(hdr)) < 0) {
+    fclose(fp);
+    return -1;
+  }
+  if (sock_send_all(client, o->name, (int)name_len) < 0) {
+    fclose(fp);
+    return -1;
+  }
+
+  uint8_t buf[1024];
+  uint64_t remain = o->size;
+  while (remain > 0) {
+    size_t chunk = (remain > sizeof(buf)) ? sizeof(buf) : (size_t)remain;
+    size_t n = fread(buf, 1, chunk, fp);
+    if (n == 0) {
+      fclose(fp);
+      return -1;
+    }
+    if (sock_send_all(client, buf, (int)n) < 0) {
+      fclose(fp);
+      return -1;
+    }
+    remain -= (uint64_t)n;
+  }
+
+  if (fclose(fp) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
+static int download_file(const offer_t *o) {
+  if (!o) return -1;
+
+  sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s == INVALID_SOCKET) {
+    return -1;
+  }
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(o->tcp_port);
+  addr.sin_addr = o->host;
+
+  printf("\n[info] connecting to %s:%u ...\n", inet_ntoa(o->host), (unsigned)o->tcp_port);
+  if (connect(s, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) == SOCKET_ERROR) {
+    printf("[error] connect failed\n> ");
+    sock_close(s);
+    return -1;
+  }
+
+  uint8_t req[8];
+  memcpy(req, "OM2G", 4);
+  write_be32(req + 4, o->id);
+
+  if (sock_send_all(s, req, (int)sizeof(req)) < 0) {
+    printf("[error] request send failed\n> ");
+    sock_close(s);
+    return -1;
+  }
+
+  uint8_t resp[18];
+  if (sock_recv_all(s, resp, (int)sizeof(resp)) < 0) {
+    printf("[error] response header recv failed\n> ");
+    sock_close(s);
+    return -1;
+  }
+  if (memcmp(resp, "OM2D", 4) != 0) {
+    printf("[error] bad response\n> ");
+    sock_close(s);
+    return -1;
+  }
+
+  uint32_t rid = read_be32(resp + 4);
+  uint64_t fsize = read_be64(resp + 8);
+  uint16_t nlen = read_be16(resp + 16);
+
+  if (rid != o->id || nlen == 0 || nlen > 512) {
+    printf("[error] mismatched response\n> ");
+    sock_close(s);
+    return -1;
+  }
+
+  /* The TCP response must agree with the UDP offer. */
+  if (fsize != o->size) {
+    printf("[error] size mismatch: offer=%llu response=%llu\n> ",
+           (unsigned long long)o->size, (unsigned long long)fsize);
+    sock_close(s);
+    return -1;
+  }
+
+  char name[513];
+  memset(name, 0, sizeof(name));
+  if (sock_recv_all(s, name, (int)nlen) < 0) {
+    printf("[error] name recv failed\n> ");
+    sock_close(s);
+    return -1;
+  }
+  name[nlen] = '\0';
+
+  char safe[520];
+  make_safe_filename(name, safe, (int)sizeof(safe));
+
+  /* Build the local names. Never overwrite an existing file: the
+     first choice is recv_<name>, then recv_<name>.1, recv_<name>.2,
+     ... The transfer goes to a temporary file (recv_<name>.part)
+     first and is renamed only when it completes, so a failed
+     transfer never leaves a complete-looking file behind. */
+  char outname[600];
+  {
+    int n_try;
+    int found = 0;
+    for (n_try = 0; n_try < 100 && !found; n_try++) {
+      FILE *probe;
+      if (n_try == 0) {
+        snprintf(outname, sizeof(outname), "recv_%s", safe);
+      } else {
+        snprintf(outname, sizeof(outname), "recv_%s.%d", safe, n_try);
+      }
+      probe = fopen(outname, "rb");
+      if (!probe) {
+        found = 1;
+      } else {
+        fclose(probe);
+      }
+    }
+    if (!found) {
+      printf("[error] too many existing files for %s\n> ", safe);
+      sock_close(s);
+      return -1;
+    }
+  }
+
+  char partname[640];
+  snprintf(partname, sizeof(partname), "recv_%s.part", safe);
+
+  FILE *fp = fopen(partname, "wb");
+  if (!fp) {
+    printf("[error] cannot open output file: %s\n> ", partname);
+    sock_close(s);
+    return -1;
+  }
+
+  printf("[info] receiving %s (%llu bytes) -> %s\n",
+         name, (unsigned long long)fsize, outname);
+
+  uint8_t buf[1024];
+  uint64_t remain = fsize;
+  uint64_t done = 0;
+  int io_failed = 0;
+  while (remain > 0) {
+    int want = (remain > sizeof(buf)) ? (int)sizeof(buf) : (int)remain;
+    int n = (int)recv(s, (char *)buf, (size_t)want, 0);
+    if (n <= 0) {
+      io_failed = 1;
+      break;
+    }
+    if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+      io_failed = 1;
+      break;
+    }
+    remain -= (uint64_t)n;
+    done += (uint64_t)n;
+
+    if ((done & 0xFFFF) == 0 || remain == 0) {
+      printf("\r[info] %llu / %llu bytes", (unsigned long long)done, (unsigned long long)fsize);
+    }
+  }
+  if (fclose(fp) != 0) {
+    io_failed = 1;
+  }
+  sock_close(s);
+
+  if (io_failed) {
+    remove(partname);
+    printf("\n[error] transfer failed; partial file removed\n> ");
+    return -1;
+  }
+
+  printf("\r[info] %llu / %llu bytes\n", (unsigned long long)done, (unsigned long long)fsize);
+  if (rename(partname, outname) != 0) {
+    remove(partname);
+    printf("[error] cannot rename %s to %s\n> ", partname, outname);
+    return -1;
+  }
+  printf("[info] download complete: %s\n> ", outname);
+  return 0;
+}
+
+#if !defined(__human68k__)
+static int tcp_server_start(uint16_t tcp_port) {
+  sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s == INVALID_SOCKET) {
+    return -1;
+  }
+
+  #ifdef SO_REUSEADDR
+  {
+    int yes = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (socklen_t)sizeof(yes));
+  }
+  #endif
+
+  struct sockaddr_in local;
+  memset(&local, 0, sizeof(local));
+  local.sin_family = AF_INET;
+  local.sin_addr.s_addr = htonl(INADDR_ANY);
+  local.sin_port = htons(tcp_port);
+
+  if (bind(s, (struct sockaddr *)&local, (socklen_t)sizeof(local)) == SOCKET_ERROR) {
+    sock_close(s);
+    return -1;
+  }
+  if (listen(s, 4) == SOCKET_ERROR) {
+    sock_close(s);
+    return -1;
+  }
+
+  (void)sock_set_nonblock(s);
+  g_tcp_listen = s;
+  return 0;
+}
+#endif /* !__human68k__ */
+
+static void tcp_server_stop(void) {
+  if (g_tcp_listen != INVALID_SOCKET) {
+    sock_close(g_tcp_listen);
+    g_tcp_listen = INVALID_SOCKET;
+  }
+}
+
+static void tcp_server_poll_and_serve(void) {
+  if (g_tcp_listen == INVALID_SOCKET) {
+    return;
+  }
+
+#if defined(__human68k__)
+  /* The X68000 file server is started on demand inside /send
+     (see x68k_wait_and_serve_once). Nothing to do here. */
+  return;
+#elif defined(_WIN32)
+  {
+    struct sockaddr_in cli;
+    socklen_t cl = (socklen_t)sizeof(cli);
+    sock_t c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
+    if (c == INVALID_SOCKET) {
+      return;
+    }
+    printf("\n[info] file connection from %s\n", inet_ntoa(cli.sin_addr));
+    (void)serve_file_once(c);
+    sock_close(c);
+    printf("> ");
+  }
+#else
+  /* The listen socket is non-blocking, but poll() tells us a
+     connection is really pending before we call accept(). */
+  {
+    struct pollfd pfd;
+    pfd.fd = (int)g_tcp_listen;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) {
+      return;
+    }
+  }
+  {
+    struct sockaddr_in cli;
+    socklen_t cl = (socklen_t)sizeof(cli);
+    sock_t c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
+    if (c == INVALID_SOCKET) {
+      return;
+    }
+    printf("\n[info] file connection from %s\n", inet_ntoa(cli.sin_addr));
+    (void)serve_file_once(c);
+    sock_close(c);
+    printf("> ");
+  }
+#endif
+}
+
+#if defined(__human68k__)
+/* X68000 /send serving path.
+   The listen socket is created and listening BEFORE the UDP offer is
+   sent (a receiver must never connect to a port that is not ready).
+   The wait uses poll() on the listen socket - implemented by the
+   current elf2x68k libsocket - with a bounded timeout, instead of a
+   blocking accept() that would freeze the whole program forever. */
+#define X68K_SERVE_WAIT_MS 60000
+
+static int x68k_wait_and_serve_once(sock_t udp_sock,
+                                    const struct sockaddr_in *dest,
+                                    const char *nick, const char *path,
+                                    uint32_t id, uint16_t tcp_port) {
+  uint64_t size = 0;
+  if (get_file_size_bytes(path, &size) != 0) {
+    printf("\n[error] cannot open file: %s\n> ", path);
+    return -1;
+  }
+
+  sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
+  if (ls == INVALID_SOCKET) {
+    printf("\n[error] cannot create TCP listen socket\n> ");
+    return -1;
+  }
+
+  struct sockaddr_in local;
+  memset(&local, 0, sizeof(local));
+  local.sin_family = AF_INET;
+  local.sin_addr.s_addr = htonl(INADDR_ANY);
+  local.sin_port = htons(tcp_port);
+
+  if (bind(ls, (struct sockaddr *)&local, (socklen_t)sizeof(local)) == SOCKET_ERROR) {
+    sock_close(ls);
+    printf("\n[error] bind failed\n> ");
+    return -1;
+  }
+  if (listen(ls, 1) == SOCKET_ERROR) {
+    sock_close(ls);
+    printf("\n[error] listen failed\n> ");
+    return -1;
+  }
+
+  /* Only now - with the listener ready - register and send the offer. */
+  if (offer_add_local(nick, path, id, tcp_port) != 0) {
+    sock_close(ls);
+    printf("\n[error] cannot register offer\n> ");
+    return -1;
+  }
+  (void)udp_send_offer(udp_sock, dest, nick, id, tcp_port,
+                       file_basename(path), size);
+  printf("\n[info] offered file id=%u name=%s size=%llu bytes (tcp %u)\n",
+         (unsigned)id, file_basename(path),
+         (unsigned long long)size, (unsigned)tcp_port);
+  printf("[info] waiting for receiver to connect (up to %d s)...\n",
+         X68K_SERVE_WAIT_MS / 1000);
+
+  {
+    struct pollfd pfd;
+    pfd.fd = (int)ls;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, X68K_SERVE_WAIT_MS) <= 0 || !(pfd.revents & POLLIN)) {
+      sock_close(ls);
+      printf("[info] no receiver connected in time\n> ");
+      return 0;
+    }
+  }
+
+  {
+    struct sockaddr_in cli;
+    socklen_t cl = (socklen_t)sizeof(cli);
+    sock_t c = accept(ls, (struct sockaddr *)&cli, &cl);
+    if (c == INVALID_SOCKET) {
+      sock_close(ls);
+      printf("[error] accept failed\n> ");
+      return -1;
+    }
+    printf("[info] connected: %s\n", inet_ntoa(cli.sin_addr));
+    (void)serve_file_once(c);
+    sock_close(c);
+  }
+  sock_close(ls);
+  printf("[info] file transfer done\n> ");
+  return 0;
+}
+#endif /* __human68k__ */
+
+/* ---------------- shared line-input state ----------------
+   The partially typed line is kept in file-scope variables so an
+   incoming message can be printed without losing it: after the
+   message, the prompt and the partial line are redrawn. */
+
+static char g_inbuf[MAX_TEXT];
+static int g_inlen = 0;
+
+static void print_incoming(const char *from_ip, const char *nick,
+                           const char *text) {
+  g_inbuf[g_inlen] = '\0';
+  if (nick) {
+    printf("\n[%s] %s: %s\n> %s", from_ip, nick, text, g_inbuf);
+  } else {
+    printf("\n[%s] %s\n> %s", from_ip, text, g_inbuf);
+  }
+  fflush(stdout);
+}
+
+/* Key-by-key input paths (Windows, X68000) echo locally.
+   Returns 1 when a complete line is ready in out, 0 otherwise,
+   -2 on Ctrl+C. */
+#if defined(_WIN32) || defined(__human68k__)
+static int input_feed_char(int c, char *out, int out_size) {
+  if (c == 3) { /* Ctrl+C */
+    return -2;
+  }
+  if (c == '\r' || c == '\n') {
+    putchar('\n');
+    g_inbuf[g_inlen] = '\0';
+    snprintf(out, (size_t)out_size, "%s", g_inbuf);
+    g_inlen = 0;
+    return 1;
+  }
+  if (c == 8 || c == 127) { /* backspace / delete */
+    if (g_inlen > 0) {
+      g_inlen--;
+      fputs("\b \b", stdout);
+    }
+    return 0;
+  }
+  if (c >= 32 && c <= 126) {
+    if (g_inlen < (int)sizeof(g_inbuf) - 1) {
+      g_inbuf[g_inlen++] = (char)c;
+      putchar((char)c);
+      fflush(stdout);
+    }
+  }
+  return 0;
+}
+#endif /* _WIN32 || __human68k__ */
 
 /* ---------------- stdin handling (best-effort) ---------------- */
 
@@ -209,17 +962,11 @@ static int stdin_make_nonblock_posix(int *old_flags) {
   (void)old_flags;
   return 0;
 #else
-  if (!old_flags) {
-    return -1;
-  }
+  if (!old_flags) return -1;
   int flags = fcntl(0, F_GETFL, 0);
-  if (flags < 0) {
-    return -1;
-  }
+  if (flags < 0) return -1;
   *old_flags = flags;
-  if (fcntl(0, F_SETFL, flags | O_NONBLOCK) < 0) {
-    return -1;
-  }
+  if (fcntl(0, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
   return 0;
 #endif
 }
@@ -236,79 +983,171 @@ static void stdin_restore_flags_posix(int old_flags) {
 
 static int stdin_poll_line(char *out, int out_size) {
 #if defined(_WIN32)
-  static char buf[MAX_TEXT];
-  static int len = 0;
-
   while (_kbhit()) {
     int c = _getch();
-
-    if (c == 3) { /* Ctrl+C */
-      return -2;
-    }
-
-    if (c == '\r' || c == '\n') {
-      putchar('\n');
-      buf[len] = '\0';
-      snprintf(out, (size_t)out_size, "%s", buf);
-      len = 0;
-      return 1;
-    }
-
-    if (c == 8) { /* backspace */
-      if (len > 0) {
-        len--;
-        fputs("\b \b", stdout);
-      }
-      continue;
-    }
-
-    if (c >= 32 && c <= 126) {
-      if (len < (int)sizeof(buf) - 1) {
-        buf[len++] = (char)c;
-        putchar((char)c);
-      }
+    int r = input_feed_char(c, out, out_size);
+    if (r != 0) {
+      return r;
     }
   }
-
   return 0;
 #else
-  static char buf[MAX_TEXT];
-  static int len = 0;
+  /* Leftover bytes from a previous read() are kept between calls, so
+     when several lines arrive in one read() none of them is lost. */
+  static char pending[512];
+  static size_t pending_len = 0;
+  static size_t pending_pos = 0;
 
-  char tmp[128];
-  ssize_t n = read(0, tmp, sizeof(tmp));
-  if (n < 0) {
-    if (errno == EWOULDBLOCK || errno == EAGAIN) {
-      return 0;
+  for (;;) {
+    if (pending_pos >= pending_len) {
+      ssize_t n = read(0, pending, sizeof(pending));
+      if (n < 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+          return 0;
+        }
+        return -1;
+      }
+      if (n == 0) {
+        return 0;
+      }
+      pending_len = (size_t)n;
+      pending_pos = 0;
     }
-    return -1;
-  }
-  if (n == 0) {
-    return 0;
-  }
 
-  for (ssize_t i = 0; i < n; i++) {
-    char c = tmp[i];
-    if (c == '\n') {
-      buf[len] = '\0';
-      snprintf(out, (size_t)out_size, "%s", buf);
-      len = 0;
-      return 1;
-    }
-    if (c == '\r') {
-      continue;
-    }
-    if (len < (int)sizeof(buf) - 1) {
-      buf[len++] = c;
+    while (pending_pos < pending_len) {
+      int c = (unsigned char)pending[pending_pos++];
+      if (c == '\n') {
+        /* The tty echoes input on POSIX; do not echo again. */
+        g_inbuf[g_inlen] = '\0';
+        snprintf(out, (size_t)out_size, "%s", g_inbuf);
+        g_inlen = 0;
+        return 1;
+      }
+      if (c == '\r') {
+        continue;
+      }
+      if (c == 3) {
+        return -2;
+      }
+      if (c == 8 || c == 127) {
+        if (g_inlen > 0) {
+          g_inlen--;
+        }
+      } else if (g_inlen < (int)sizeof(g_inbuf) - 1) {
+        g_inbuf[g_inlen++] = (char)c;
+      }
+      if (pending_pos >= pending_len) {
+        break;
+      }
     }
   }
-  return 0;
 #endif
 }
 
 #endif /* !__human68k__ */
 
-/* ---------------- main ---------------- */
+#if defined(__human68k__)
+/* X68000 non-blocking keyboard input via IOCS _B_KEYSNS/_B_KEYINP.
+   Replaces the old blocking fgets() loop, so incoming messages are
+   shown while the user is typing. Runtime verification is pending;
+   see docs/development.md. */
+static int stdin_poll_line_x68k(char *out, int out_size) {
+  while (_iocs_b_keysns() != 0) {
+    int k = _iocs_b_keyinp();
+    int c = k & 0xFF;
+    int r = input_feed_char(c, out, out_size);
+    if (r != 0) {
+      return r;
+    }
+  }
+  return 0;
+}
+#endif /* __human68k__ */
+
+static void handle_user_line(sock_t udp_sock,
+                             const struct sockaddr_in *bcast_dest,
+                             const char *my_nick,
+                             uint16_t tcp_port,
+                             const char *line) {
+  if (!line || !bcast_dest) {
+    return;
+  }
+
+  if (strcmp(line, "/help") == 0) {
+    printf("Commands:\n  /quit\n  /help\n  /files\n  /send <path>\n  /get <id>\n");
+    printf("> ");
+    return;
+  }
+
+  if (strcmp(line, "/files") == 0) {
+    offers_list();
+    return;
+  }
+
+  if (strncmp(line, "/send ", 6) == 0) {
+    const char *path = line + 6;
+    while (*path == ' ') path++;
+    if (*path == '\0') {
+      printf("\n[error] usage: /send <path>\n> ");
+      return;
+    }
+
+    uint32_t id = gen_xfer_id();
+
+#if defined(__human68k__)
+    /* Listener first, offer second (handled inside). One receiver. */
+    (void)x68k_wait_and_serve_once(udp_sock, bcast_dest, my_nick, path, id, tcp_port);
+#else
+    /* The standing TCP server was started at program startup. If it
+       is not running, do not send an offer nobody can download. */
+    if (g_tcp_listen == INVALID_SOCKET) {
+      printf("\n[error] file server is not running; offer not sent\n> ");
+      return;
+    }
+    if (offer_add_local(my_nick, path, id, tcp_port) != 0) {
+      printf("\n[error] cannot open file: %s\n> ", path);
+      return;
+    }
+    {
+      offer_t *o = offer_find_local(id);
+      (void)udp_send_offer(udp_sock, bcast_dest, my_nick, id, tcp_port, o->name, o->size);
+      printf("\n[info] offered file id=%u name=%s size=%llu bytes (tcp %u)\n> ",
+             (unsigned)id, o->name, (unsigned long long)o->size, (unsigned)tcp_port);
+    }
+#endif
+    return;
+  }
+
+  if (strncmp(line, "/get ", 5) == 0) {
+    const char *idstr = line + 5;
+    while (*idstr == ' ') idstr++;
+    uint32_t id = (uint32_t)strtoul(idstr, NULL, 10);
+    offer_t *o = NULL;
+    for (int i = 0; i < MAX_OFFERS; i++) {
+      if (g_offers[i].used && !g_offers[i].is_local && g_offers[i].id == id) {
+        o = &g_offers[i];
+        break;
+      }
+    }
+    if (!o) {
+      printf("\n[error] unknown offer id=%u\n> ", (unsigned)id);
+      return;
+    }
+    (void)download_file(o);
+    return;
+  }
+
+  /* Normal chat message */
+  if (line[0] == '\0') {
+    printf("> ");
+    return;
+  }
+  char pkt[MAX_PKT];
+  format_chat_packet(pkt, (int)sizeof(pkt), my_nick, line);
+  (void)sendto(udp_sock, pkt, (size_t)strlen(pkt), 0,
+               (const struct sockaddr *)bcast_dest, (socklen_t)sizeof(*bcast_dest));
+  printf("> ");
+}
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -340,11 +1179,45 @@ int main(int argc, char **argv) {
       send_once = argv[++i];
       continue;
     }
-
     fprintf(stderr, "Unknown/invalid argument: %s\n", argv[i]);
     usage(argv[0]);
     return 1;
   }
+
+  if (port < 1 || port > 65535) {
+    fprintf(stderr, "Invalid port number: %d (must be 1-65535)\n", port);
+    return 1;
+  }
+  if (port == 65535) {
+    fprintf(stderr, "Invalid port number: %d (file TCP port would overflow)\n", port);
+    return 1;
+  }
+
+  /* Nickname: 1..MAX_NICK-1 chars, no '|' (packet separator) and no
+     control characters. */
+  {
+    size_t nl = strlen(nick);
+    size_t i;
+    if (nl == 0 || nl >= MAX_NICK) {
+      fprintf(stderr, "Invalid nickname (1-%d characters)\n", MAX_NICK - 1);
+      return 1;
+    }
+    for (i = 0; i < nl; i++) {
+      unsigned char c = (unsigned char)nick[i];
+      if (c == '|' || c < 32 || c == 127) {
+        fprintf(stderr, "Invalid character in nickname\n");
+        return 1;
+      }
+    }
+  }
+
+  srand((unsigned)time(NULL));
+
+#if !defined(_WIN32) && !defined(__human68k__)
+  /* A disconnected TCP peer must not kill the process with SIGPIPE;
+     send() should return an error instead. */
+  signal(SIGPIPE, SIG_IGN);
+#endif
 
   if (net_init() != 0) {
     fprintf(stderr, "net_init() failed\n");
@@ -361,21 +1234,18 @@ int main(int argc, char **argv) {
   /* Best-effort socket options (guarded for X68000/libsocket). */
   {
     int yes = 1;
-
     #ifdef SO_REUSEADDR
       (void)setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (socklen_t)sizeof(yes));
     #endif
-
     #ifdef SO_REUSEPORT
       (void)setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, (const char *)&yes, (socklen_t)sizeof(yes));
     #endif
-
     #ifdef SO_BROADCAST
       (void)setsockopt(sock, SOL_SOCKET, SO_BROADCAST, (const char *)&yes, (socklen_t)sizeof(yes));
     #endif
   }
 
-  /* Bind local port */
+  /* Bind local UDP port */
   {
     struct sockaddr_in local;
     memset(&local, 0, sizeof(local));
@@ -407,29 +1277,39 @@ int main(int argc, char **argv) {
     dest.sin_addr.s_addr = addr_be;
   }
 
-  (void)sock_set_nonblock(sock); /* X68000 uses SO_SOCKLENRECV polling anyway */
+  (void)sock_set_nonblock(sock); /* also keeps a failed sendto() from
+                                    spinning inside libsocket on X68000 */
 
-  /* Send-once mode */
+  uint16_t tcp_port = (uint16_t)(port + 1);
+
+#if !defined(__human68k__)
+  if (tcp_server_start(tcp_port) != 0) {
+    fprintf(stderr, "Warning: could not start TCP file server on port %u\n", (unsigned)tcp_port);
+  }
+#endif
+
+  /* Send-once chat mode */
   if (send_once) {
     char pkt[MAX_PKT];
-    format_packet(pkt, (int)sizeof(pkt), nick, send_once);
-    int len = (int)strlen(pkt);
-    int sent = (int)sendto(sock, pkt, (size_t)len, 0,
+    format_chat_packet(pkt, (int)sizeof(pkt), nick, send_once);
+    int sent = (int)sendto(sock, pkt, (size_t)strlen(pkt), 0,
                            (struct sockaddr *)&dest, (socklen_t)sizeof(dest));
     if (sent < 0) {
       fprintf(stderr, "sendto() failed: %s\n", net_last_error_str());
     }
     sock_close(sock);
+    tcp_server_stop();
     net_cleanup();
     return (sent < 0) ? 1 : 0;
   }
 
-  printf("Omni Messenger (omnimsg) - LAN chat (UDP broadcast)\n");
+  printf("Omni Messenger (omnimsg)\n");
   printf("  nick      : %s\n", nick);
-  printf("  port      : %d\n", port);
+  printf("  udp port  : %d\n", port);
   printf("  broadcast : %s\n", bcast_ip);
+  printf("  file TCP  : %u\n", (unsigned)tcp_port);
   printf("\nType a message and press Enter to broadcast.\n");
-  printf("Commands: /quit, /help\n\n");
+  printf("Commands: /quit, /help, /files, /send <path>, /get <id>\n\n");
 
 #if !defined(__human68k__)
   int old_stdin_flags = -1;
@@ -439,7 +1319,7 @@ int main(int argc, char **argv) {
   printf("> ");
 
   for (;;) {
-    /* Drain pending packets */
+    /* Drain pending UDP packets */
     for (;;) {
       char buf[MAX_PKT];
       struct sockaddr_in from;
@@ -455,61 +1335,47 @@ int main(int argc, char **argv) {
       }
       buf[n] = '\0';
 
-      {
-        char from_nick[MAX_NICK];
-        char from_text[MAX_TEXT];
-        if (parse_packet(buf, from_nick, (int)sizeof(from_nick),
-                         from_text, (int)sizeof(from_text)) == 0) {
-          printf("\n[%s] %s: %s\n> ",
-                 inet_ntoa(from.sin_addr), from_nick, from_text);
-        } else {
-          printf("\n[%s] %s\n> ", inet_ntoa(from.sin_addr), buf);
-        }
+      char from_nick[MAX_NICK];
+      char from_text[MAX_TEXT];
+      if (parse_chat_packet(buf, from_nick, (int)sizeof(from_nick),
+                            from_text, (int)sizeof(from_text)) == 0) {
+        print_incoming(inet_ntoa(from.sin_addr), from_nick, from_text);
+        continue;
       }
+
+      /* File offer? */
+      char onick[MAX_NICK];
+      char oname[MAX_TEXT];
+      uint32_t oid = 0;
+      uint16_t otcp = 0;
+      uint64_t osz = 0;
+      if (parse_offer_msg(buf, onick, (int)sizeof(onick), &oid, &otcp, oname, (int)sizeof(oname), &osz) == 0) {
+        char notice[MAX_TEXT + 128];
+        offer_add_remote(onick, from.sin_addr, oid, otcp, oname, osz);
+        snprintf(notice, sizeof(notice),
+                 "file offer from %s: id=%u %s (%llu bytes). Use /get %u",
+                 onick, (unsigned)oid, oname,
+                 (unsigned long long)osz, (unsigned)oid);
+        print_incoming(inet_ntoa(from.sin_addr), NULL, notice);
+        continue;
+      }
+
+      /* Unknown packet: show raw */
+      print_incoming(inet_ntoa(from.sin_addr), NULL, buf);
     }
 
-    /* Read user input */
+    /* Serve one TCP file request if present (non-X68000). */
+    tcp_server_poll_and_serve();
+
+    /* Read user input (non-blocking on all platforms). */
+    {
+      char line[MAX_TEXT];
 #if defined(__human68k__)
-    /* Baseline: blocking input. */
-    {
-      char line[MAX_TEXT];
-      if (!fgets(line, sizeof(line), stdin)) {
-        break;
-      }
-      /* strip CR/LF */
-      {
-        size_t L = strlen(line);
-        while (L > 0 && (line[L - 1] == '\n' || line[L - 1] == '\r')) {
-          line[L - 1] = '\0';
-          L--;
-        }
-      }
-
-      if (strcmp(line, "/quit") == 0) {
-        break;
-      }
-      if (strcmp(line, "/help") == 0) {
-        printf("Commands: /quit, /help\n");
-        printf("> ");
-        continue;
-      }
-      if (line[0] == '\0') {
-        printf("> ");
-        continue;
-      }
-
-      char pkt[MAX_PKT];
-      format_packet(pkt, (int)sizeof(pkt), nick, line);
-      int len = (int)strlen(pkt);
-      (void)sendto(sock, pkt, (size_t)len, 0,
-                   (struct sockaddr *)&dest, (socklen_t)sizeof(dest));
-      printf("> ");
-    }
+      int r = stdin_poll_line_x68k(line, (int)sizeof(line));
 #else
-    {
-      char line[MAX_TEXT];
       int r = stdin_poll_line(line, (int)sizeof(line));
-      if (r == -2) { /* Ctrl+C on Windows */
+#endif
+      if (r == -2) { /* Ctrl+C */
         break;
       }
       if (r < 0) {
@@ -520,25 +1386,26 @@ int main(int argc, char **argv) {
         if (strcmp(line, "/quit") == 0) {
           break;
         }
-        if (strcmp(line, "/help") == 0) {
-          printf("Commands: /quit, /help\n> ");
-          continue;
-        }
-        if (line[0] != '\0') {
-          char pkt[MAX_PKT];
-          format_packet(pkt, (int)sizeof(pkt), nick, line);
-          int len = (int)strlen(pkt);
-          (void)sendto(sock, pkt, (size_t)len, 0,
-                       (struct sockaddr *)&dest, (socklen_t)sizeof(dest));
-          printf("> ");
-        } else {
-          printf("> ");
-        }
+        handle_user_line(sock, &dest, nick, tcp_port, line);
       }
     }
-#endif
 
+#if !defined(_WIN32) && !defined(__human68k__)
+    /* Wait for the next event with poll() instead of sleeping:
+       stdin, the UDP socket and the TCP listen socket. */
+    {
+      struct pollfd pfds[3];
+      int np = 0;
+      pfds[np].fd = 0;           pfds[np].events = POLLIN; pfds[np].revents = 0; np++;
+      pfds[np].fd = (int)sock;   pfds[np].events = POLLIN; pfds[np].revents = 0; np++;
+      if (g_tcp_listen != INVALID_SOCKET) {
+        pfds[np].fd = (int)g_tcp_listen; pfds[np].events = POLLIN; pfds[np].revents = 0; np++;
+      }
+      (void)poll(pfds, (nfds_t)np, 10);
+    }
+#else
     tiny_sleep_ms(10);
+#endif
   }
 
 #if !defined(__human68k__)
@@ -546,6 +1413,7 @@ int main(int argc, char **argv) {
 #endif
 
   sock_close(sock);
+  tcp_server_stop();
   net_cleanup();
   printf("\nBye.\n");
   return 0;

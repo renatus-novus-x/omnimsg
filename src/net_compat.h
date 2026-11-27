@@ -9,10 +9,13 @@
     - X68000 (elf2x68k + libsocket, Human68k)
 
   Notes (X68000 / libsocket):
-    - errno is not reliable (often EIO for any error)
-    - setsockopt/getsockopt exist but are for driver-specific options only.
-      Typical POSIX options like SO_BROADCAST / SO_REUSEADDR are not provided.
-    - emulate non-blocking receive by checking SO_SOCKLENRECV via getsockopt.
+    - errno is not reliable (often EIO for any error). Prefer SO_SOCKERR if needed.
+    - setsockopt/getsockopt are driver-specific. Usual POSIX options like SO_BROADCAST may not exist.
+    - emulate non-blocking UDP receive by checking SO_SOCKLENRECV via getsockopt.
+
+  Wire format:
+    - Use network byte order (big-endian) for binary headers so Intel (little-endian)
+      and 68000 (big-endian) interoperate.
 */
 
 #include <stdint.h>
@@ -167,6 +170,55 @@ static inline const char *net_last_error_str(void) {
 #else
   return strerror(errno);
 #endif
+}
+
+/* ---------- 64-bit byte order helpers ---------- */
+
+static inline uint64_t bswap64_u(uint64_t x) {
+  return ((x & 0x00000000000000FFULL) << 56) |
+         ((x & 0x000000000000FF00ULL) << 40) |
+         ((x & 0x0000000000FF0000ULL) << 24) |
+         ((x & 0x00000000FF000000ULL) <<  8) |
+         ((x & 0x000000FF00000000ULL) >>  8) |
+         ((x & 0x0000FF0000000000ULL) >> 24) |
+         ((x & 0x00FF000000000000ULL) >> 40) |
+         ((x & 0xFF00000000000000ULL) >> 56);
+}
+
+static inline uint64_t htonll(uint64_t x) {
+  return (htonl(1) == 1) ? x : bswap64_u(x);
+}
+
+static inline uint64_t ntohll(uint64_t x) {
+  return (ntohl(1) == 1) ? x : bswap64_u(x);
+}
+
+/* ---------- full send/recv helpers (blocking) ---------- */
+
+static inline int sock_send_all(sock_t s, const void *buf, int len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  int sent_total = 0;
+  while (sent_total < len) {
+    int n = (int)send(s, (const char *)(p + sent_total), (size_t)(len - sent_total), 0);
+    if (n <= 0) {
+      return -1;
+    }
+    sent_total += n;
+  }
+  return sent_total;
+}
+
+static inline int sock_recv_all(sock_t s, void *buf, int len) {
+  uint8_t *p = (uint8_t *)buf;
+  int recvd_total = 0;
+  while (recvd_total < len) {
+    int n = (int)recv(s, (char *)(p + recvd_total), (size_t)(len - recvd_total), 0);
+    if (n <= 0) {
+      return -1;
+    }
+    recvd_total += n;
+  }
+  return recvd_total;
 }
 
 #endif /* NET_COMPAT_H */
