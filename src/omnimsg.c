@@ -1032,12 +1032,26 @@ static int input_feed_char(int c, char *out, int out_size) {
   }
   if (c == 8 || c == 127) { /* backspace / delete */
     if (g_inlen > 0) {
-      g_inlen--;
-      fputs("\b \b", stdout);
+      /* Delete one whole character. The line is Shift_JIS on
+         this input path (Windows CP932 / Human68k console): a
+         2-byte character occupies two bytes and two console
+         cells, so erase both. */
+      int n = 1;
+      if (g_inlen >= 2 &&
+          sjis_is_lead((unsigned char)g_inbuf[g_inlen - 2]) &&
+          sjis_is_trail((unsigned char)g_inbuf[g_inlen - 1])) {
+        n = 2;
+      }
+      g_inlen -= n;
+      fputs((n == 2) ? "\b \b\b \b" : "\b \b", stdout);
+      fflush(stdout);
     }
     return 0;
   }
-  if (c >= 32 && c <= 126) {
+  if (c >= 32 && c != 127) {
+    /* Bytes >= 0x80 are accepted as well: they are the lead and
+       trail bytes of Shift_JIS characters (and halfwidth
+       katakana) typed on the console. */
     if (g_inlen < (int)sizeof(g_inbuf) - 1) {
       g_inbuf[g_inlen++] = (char)c;
       putchar((char)c);
