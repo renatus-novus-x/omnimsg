@@ -22,6 +22,12 @@
 #include <string.h>
 #include <stdio.h>
 
+#include "sjis.h"
+
+#if !defined(_WIN32) && !defined(__human68k__)
+  #include <iconv.h>
+#endif
+
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
@@ -261,6 +267,150 @@ static inline int sock_recv_all(sock_t s, void *buf, int len) {
     recvd_total += n;
   }
   return recvd_total;
+}
+
+/* ---------- text encoding conversion ----------
+   All text on the wire (nicknames, chat text, file names) is
+   Shift_JIS. What "local" text means depends on the console:
+
+     - X68000 (Human68k): the console is Shift_JIS already.
+     - Windows: a Japanese Windows console runs code page 932,
+       which is Shift_JIS for practical purposes.
+     - macOS / Linux: the terminal is UTF-8, so text is converted
+       with iconv (part of the system C library on both) at the
+       boundary between the console and the wire.
+
+   On Windows and X68000 the conversions below are plain copies.
+   On POSIX, characters that Shift_JIS cannot represent are
+   replaced with '?', and the output is truncated at a character
+   boundary when it does not fit. */
+
+#if !defined(_WIN32) && !defined(__human68k__)
+static inline int text_convert_iconv(const char *from_enc, const char *to_enc,
+                                     int from_is_utf8,
+                                     const char *in, char *out, int out_size) {
+  char tmp[1024];
+  char *inp;
+  size_t in_left;
+  char *outp;
+  size_t out_left;
+  iconv_t cd;
+
+  if (!in) {
+    in = "";
+  }
+  if (!out || out_size <= 0) {
+    return -1;
+  }
+  out[0] = '\0';
+
+  cd = iconv_open(to_enc, from_enc);
+  if (cd == (iconv_t)-1) {
+    /* No converter available: fall back to a plain copy so ASCII
+       text keeps working. */
+    snprintf(out, (size_t)out_size, "%s", in);
+    return 0;
+  }
+
+  snprintf(tmp, sizeof(tmp), "%s", in); /* iconv wants a char* */
+  inp = tmp;
+  in_left = strlen(tmp);
+  outp = out;
+  out_left = (size_t)out_size - 1;
+
+  while (in_left > 0) {
+    size_t r = iconv(cd, &inp, &in_left, &outp, &out_left);
+    if (r != (size_t)-1) {
+      break;
+    }
+    if (errno == E2BIG) {
+      break; /* output buffer full: truncate here */
+    }
+    /* EILSEQ (character not representable) or EINVAL (incomplete
+       character at the end of the input): emit one '?' for the
+       whole character, skip it, and reset the converter state.
+       Skipping byte by byte instead would print one '?' per
+       byte of a multi-byte character. */
+    if (out_left == 0) {
+      break;
+    }
+    *outp++ = '?';
+    out_left--;
+    {
+      int skip;
+      if (from_is_utf8) {
+        unsigned char c = (unsigned char)*inp;
+        skip = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+      } else {
+        skip = sjis_char_len(inp);
+      }
+      if ((size_t)skip > in_left) {
+        skip = (int)in_left;
+      }
+      inp += skip;
+      in_left -= (size_t)skip;
+    }
+    (void)iconv(cd, NULL, NULL, NULL, NULL);
+  }
+  iconv_close(cd);
+  *outp = '\0';
+  return 0;
+}
+#endif /* POSIX text conversion */
+
+static inline int text_local_to_wire(const char *in, char *out, int out_size) {
+#if defined(_WIN32) || defined(__human68k__)
+  if (!in) {
+    in = "";
+  }
+  if (!out || out_size <= 0) {
+    return -1;
+  }
+  snprintf(out, (size_t)out_size, "%s", in);
+  return 0;
+#else
+  return text_convert_iconv("UTF-8", "SHIFT_JIS", 1, in, out, out_size);
+#endif
+}
+
+static inline int text_wire_to_local(const char *in, char *out, int out_size) {
+#if defined(_WIN32) || defined(__human68k__)
+  if (!in) {
+    in = "";
+  }
+  if (!out || out_size <= 0) {
+    return -1;
+  }
+  snprintf(out, (size_t)out_size, "%s", in);
+  return 0;
+#else
+  return text_convert_iconv("SHIFT_JIS", "UTF-8", 0, in, out, out_size);
+#endif
+}
+
+/* Truncate a local-encoding string in place to at most max_bytes
+   bytes without splitting a character. The local encoding is
+   Shift_JIS on Windows / X68000 and UTF-8 on POSIX hosts. */
+static inline void text_truncate_local(char *s, int max_bytes) {
+  if (!s || max_bytes < 0) {
+    return;
+  }
+#if defined(_WIN32) || defined(__human68k__)
+  sjis_truncate(s, (size_t)max_bytes);
+#else
+  {
+    size_t len = strlen(s);
+    size_t cut;
+    if ((int)len <= max_bytes) {
+      return;
+    }
+    cut = (size_t)max_bytes;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) {
+      cut--; /* back off to the start of the split sequence */
+    }
+    s[cut] = '\0';
+  }
+#endif
 }
 
 #endif /* NET_COMPAT_H */
