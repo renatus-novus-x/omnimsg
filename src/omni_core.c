@@ -74,9 +74,15 @@ static int g_ready = 0;
 static sock_t g_udp = INVALID_SOCKET;
 static offer_t g_offers[MAX_OFFERS];
 static sock_t g_tcp_listen = INVALID_SOCKET;
-/* The one broadcast destination, built in omni_core_init()
-   from cfg->broadcast (default 255.255.255.255). */
-static struct sockaddr_in g_dest;
+/* Broadcast destinations: OM0/OM1/OM2O are sent to every entry.
+   Built in omni_core_init() from cfg->broadcast (an explicit
+   comma-separated list) or automatically (the subnet-directed
+   broadcast of each local interface, falling back to
+   255.255.255.255). See docs/protocol.md. */
+#define MAX_BCAST_DESTS 8
+static struct sockaddr_in g_dests[MAX_BCAST_DESTS];
+static int g_ndests = 0;
+static char g_dests_summary[MAX_BCAST_DESTS * 16 + 8];
 static char g_nick_wire[MAX_NICK];
 static char g_nick_local[OMNI_MAX_NICK * 2];
 static uint16_t g_tcp_port = 0;
@@ -126,14 +132,127 @@ static int parse_ipv4(const char *s, uint32_t *out_addr_be) {
   return 0;
 }
 
-/* Send one text packet to the broadcast destination. */
-static int send_broadcast_pkt(sock_t sock, const char *pkt) {
-  if (sendto(sock, pkt, (int)strlen(pkt), 0,
-             (const struct sockaddr *)&g_dest,
-             (socklen_t)sizeof(g_dest)) < 0) {
+/* Add one broadcast destination (network-byte-order address).
+   Duplicates and entries beyond MAX_BCAST_DESTS are dropped. */
+static void dest_add(uint32_t addr_be, uint16_t port) {
+  int i;
+  for (i = 0; i < g_ndests; i++) {
+    if (g_dests[i].sin_addr.s_addr == addr_be) {
+      return;
+    }
+  }
+  if (g_ndests >= MAX_BCAST_DESTS) {
+    return;
+  }
+  memset(&g_dests[g_ndests], 0, sizeof(g_dests[g_ndests]));
+  g_dests[g_ndests].sin_family = AF_INET;
+  g_dests[g_ndests].sin_port = htons(port);
+  g_dests[g_ndests].sin_addr.s_addr = addr_be;
+  g_ndests++;
+}
+
+/* Parse a comma-separated IPv4 list ("192.168.11.255, 10.0.0.255")
+   into g_dests. Spaces around entries are allowed. Returns 0 on
+   success, -1 if any entry is invalid or the list is empty. */
+static int parse_broadcast_list(const char *s, uint16_t port) {
+  char buf[256];
+  char *p;
+  if (!s || strlen(s) >= sizeof(buf)) {
     return -1;
   }
-  return 0;
+  strcpy(buf, s);
+  g_ndests = 0;
+  p = buf;
+  for (;;) {
+    char *comma = strchr(p, ',');
+    char *tok_end = comma ? comma : p + strlen(p);
+    char *a = p;
+    char *b = tok_end;
+    uint32_t addr_be = 0;
+    while (a < b && (*a == ' ' || *a == '\t')) {
+      a++;
+    }
+    while (b > a && (b[-1] == ' ' || b[-1] == '\t')) {
+      b--;
+    }
+    if (a == b) {
+      return -1; /* empty entry */
+    }
+    *b = '\0';
+    if (parse_ipv4(a, &addr_be) != 0) {
+      return -1;
+    }
+    dest_add(addr_be, port);
+    if (!comma) {
+      break;
+    }
+    p = comma + 1;
+  }
+  return (g_ndests > 0) ? 0 : -1;
+}
+
+/* Automatic destinations: the subnet-directed broadcast of each
+   local interface (net_broadcast_addrs in net_compat.h). Falls
+   back to the single destination 255.255.255.255 when the
+   platform cannot determine any. */
+static void build_auto_dests(uint16_t port) {
+  uint32_t addrs[OMNI_MAX_BCAST_ADDRS];
+  int n = net_broadcast_addrs(addrs, OMNI_MAX_BCAST_ADDRS);
+  int i;
+  g_ndests = 0;
+  for (i = 0; i < n; i++) {
+    dest_add(addrs[i], port);
+  }
+  if (g_ndests == 0) {
+    uint32_t addr_be = 0;
+    if (parse_ipv4("255.255.255.255", &addr_be) == 0) {
+      dest_add(addr_be, port);
+    }
+  }
+}
+
+/* "192.168.11.255, 10.0.0.255" form of g_dests, for banners. */
+static void build_dests_summary(void) {
+  int off = 0;
+  int i;
+  g_dests_summary[0] = '\0';
+  if (g_ndests == 0) {
+    snprintf(g_dests_summary, sizeof(g_dests_summary), "(none)");
+    return;
+  }
+  for (i = 0; i < g_ndests; i++) {
+    const unsigned char *b =
+        (const unsigned char *)&g_dests[i].sin_addr.s_addr;
+    int w = snprintf(g_dests_summary + off,
+                     sizeof(g_dests_summary) - (size_t)off,
+                     "%s%u.%u.%u.%u", (i > 0) ? ", " : "",
+                     (unsigned)b[0], (unsigned)b[1], (unsigned)b[2],
+                     (unsigned)b[3]);
+    if (w < 0) {
+      break;
+    }
+    off += w;
+    if ((size_t)off >= sizeof(g_dests_summary)) {
+      break;
+    }
+  }
+}
+
+/* Send one text packet to every broadcast destination. A failure
+   on one destination does not stop the others (on X68000 the
+   socket is non-blocking, so a failed sendto returns at once).
+   Returns 0 if at least one send succeeded, -1 otherwise. */
+static int sendto_all_dests(sock_t s, const char *pkt) {
+  int ok = 0;
+  int i;
+  for (i = 0; i < g_ndests; i++) {
+    if (sendto(s, pkt, (int)strlen(pkt), 0,
+               (const struct sockaddr *)&g_dests[i],
+               (socklen_t)sizeof(g_dests[i])) >= 0) {
+      ok = 1;
+    }
+  }
+  return ok ? 0 : -1;
 }
 
 /* Copy src into dst, truncating at dst_size - 1 bytes. The cut
@@ -310,7 +429,7 @@ static void send_hello(void) {
     return;
   }
   snprintf(pkt, sizeof(pkt), "OM0|%s", g_nick_wire);
-  (void)send_broadcast_pkt(g_udp, pkt);
+  (void)sendto_all_dests(g_udp, pkt);
   g_last_hello = time(NULL);
 }
 
@@ -502,7 +621,7 @@ static int udp_send_offer(sock_t udp_sock,
            (unsigned)tcp_port,
            name_wire,
            (unsigned long long)size);
-  return send_broadcast_pkt(udp_sock, msg);
+  return sendto_all_dests(udp_sock, msg);
 }
 
 static int parse_offer_msg(const char *pkt,
@@ -1126,24 +1245,22 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
     }
   }
 
-  /* Broadcast destination: the explicit address from the
-     frontend, or the default limited broadcast. */
-  {
-    const char *bc = (cfg && cfg->broadcast && cfg->broadcast[0])
-                     ? cfg->broadcast : "255.255.255.255";
-    uint32_t addr_be = 0;
-    if (parse_ipv4(bc, &addr_be) != 0) {
-      noticef("Invalid broadcast IP: %s", bc);
+  /* Broadcast destinations: an explicit comma-separated list
+     from the frontend, or automatic (the subnet-directed
+     broadcast of each local interface, falling back to
+     255.255.255.255). See docs/protocol.md. */
+  if (cfg && cfg->broadcast) {
+    if (parse_broadcast_list(cfg->broadcast, (uint16_t)port) != 0) {
+      noticef("Invalid broadcast IP: %s", cfg->broadcast);
       sock_close(g_udp);
       g_udp = INVALID_SOCKET;
       net_cleanup();
       return -1;
     }
-    memset(&g_dest, 0, sizeof(g_dest));
-    g_dest.sin_family = AF_INET;
-    g_dest.sin_port = htons((uint16_t)port);
-    g_dest.sin_addr.s_addr = addr_be;
+  } else {
+    build_auto_dests((uint16_t)port);
   }
+  build_dests_summary();
 
   (void)sock_set_nonblock(g_udp); /* also keeps a failed sendto() from
                                      spinning inside libsocket on X68000 */
@@ -1168,8 +1285,9 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
       struct sockaddr_in pa;
       socklen_t pl = (socklen_t)sizeof(pa);
       memset(&pa, 0, sizeof(pa));
-      if (connect(probe, (struct sockaddr *)&g_dest,
-                  (socklen_t)sizeof(g_dest)) == 0 &&
+      if (g_ndests > 0 &&
+          connect(probe, (struct sockaddr *)&g_dests[0],
+                  (socklen_t)sizeof(g_dests[0])) == 0 &&
           getsockname(probe, (struct sockaddr *)&pa, &pl) == 0 &&
           pa.sin_addr.s_addr != 0) {
         char full[MAX_NICK * 2 + 24];
@@ -1307,7 +1425,7 @@ int omni_core_send_chat(const char *text) {
   }
   text_local_to_wire(text, line_wire, (int)sizeof(line_wire));
   format_chat_packet(pkt, (int)sizeof(pkt), g_nick_wire, line_wire);
-  rc = send_broadcast_pkt(g_udp, pkt);
+  rc = sendto_all_dests(g_udp, pkt);
   return rc;
 }
 
@@ -1446,3 +1564,6 @@ const char *omni_core_my_nick(void) {
   return g_nick_local;
 }
 
+const char *omni_core_broadcast_summary(void) {
+  return g_dests_summary;
+}

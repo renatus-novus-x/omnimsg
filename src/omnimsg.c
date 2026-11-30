@@ -70,7 +70,7 @@ static void usage(const char *prog) {
     "Options:\n"
     "  --nick <name>        nickname (default: host name)\n"
     "  --port <port>        UDP port (default: 24250)\n"
-    "  --broadcast <ip>     broadcast IP (default: 255.255.255.255)\n"
+    "  --broadcast <ip[,ip...]>  broadcast IPs (default: subnet broadcast, fallback 255.255.255.255)\n"
     "  --send <text>        send one chat message and exit\n"
     "  --help               show this help\n\n"
     "Interactive commands:\n"
@@ -498,7 +498,8 @@ int main(int argc, char **argv) {
 
   const char *nick = NULL; /* NULL: core defaults to the host name */
   int port = 24250;
-  const char *bcast_ip = "255.255.255.255";
+  const char *bcast_ip = NULL; /* NULL: core auto-selects the
+                                  subnet broadcast (see banner) */
   const char *send_once = NULL;
 
   for (int i = 1; i < argc; i++) {
@@ -568,7 +569,7 @@ int main(int argc, char **argv) {
   printf("Omni Messenger (omnimsg)\n");
   printf("  nick      : %s\n", omni_core_my_nick());
   printf("  udp port  : %d\n", port);
-  printf("  broadcast : %s\n", bcast_ip);
+  printf("  broadcast : %s\n", omni_core_broadcast_summary());
   printf("  file TCP  : %u\n", (unsigned)(port + 1));
   printf("\nType a message and press Enter to broadcast.\n");
   printf("Commands: /quit, /help, /files, /send <path>, /get <id>\n\n");

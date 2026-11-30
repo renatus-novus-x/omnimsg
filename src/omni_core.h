@@ -68,7 +68,12 @@ typedef struct {
                             "Human68k(<IP>)" / "SX-Window(<IP>)"
                             on X68000, "anon" as a fallback */
   int port;              /* UDP port; 0 = default 24250 */
-  const char *broadcast; /* dotted IPv4; NULL = 255.255.255.255 */
+  const char *broadcast; /* comma-separated dotted IPv4 list;
+                            NULL = automatic: the subnet-directed
+                            broadcast address of each local
+                            interface, falling back to
+                            255.255.255.255 when none can be
+                            determined (see docs/protocol.md) */
 } omni_config;
 
 /* Returns 0 on success, -1 on a fatal setup error (message via
@@ -106,6 +111,10 @@ const omni_offer_info *omni_core_offer_at(int idx);
 /* Own nickname in local encoding. */
 const char *omni_core_my_nick(void);
 
+/* Effective broadcast destinations as one printable string
+   ("192.168.11.255, 10.0.0.255"). Valid after a successful
+   omni_core_init(); empty before that. */
+const char *omni_core_broadcast_summary(void);
 
 #ifdef __cplusplus
 }

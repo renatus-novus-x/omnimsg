@@ -19,8 +19,9 @@ add_executable(omnimsg
 target_link_libraries(omnimsg omni_core)
 
 if (WIN32)
-  target_link_libraries(omnimsg ws2_32)
-  target_link_libraries(omni_core ws2_32)
+  # iphlpapi: GetAdaptersAddresses (broadcast discovery in the core)
+  target_link_libraries(omnimsg ws2_32 iphlpapi)
+  target_link_libraries(omni_core ws2_32 iphlpapi)
   target_compile_definitions(omnimsg PRIVATE _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS)
   target_compile_definitions(omni_core PRIVATE _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS)
 endif()
