@@ -34,6 +34,7 @@
 
 #if defined(_WIN32)
   #include <conio.h>
+  #include <wchar.h>
   #include <windows.h>
 #else
   #include <unistd.h>
@@ -172,10 +173,11 @@ static void cb_progress(void *ud, uint64_t done, uint64_t total) {
   }
 }
 
-/* Key-by-key input paths (Windows, X68000) echo locally.
+/* Key-by-key input path (X68000) with local echo. Windows uses
+   the wide-character path (input_feed_wchar) instead.
    Returns 1 when a complete line is ready in out, 0 otherwise,
    -2 on Ctrl+C. */
-#if defined(_WIN32) || defined(__human68k__)
+#if defined(__human68k__)
 static int input_feed_char(int c, char *out, int out_size) {
   if (c == 3) { /* Ctrl+C */
     return -2;
@@ -217,7 +219,92 @@ static int input_feed_char(int c, char *out, int out_size) {
   }
   return 0;
 }
-#endif /* _WIN32 || __human68k__ */
+#endif /* __human68k__ */
+
+#if defined(_WIN32)
+/* Windows wide-character input path.
+   The byte path (_getch) garbles Japanese typed through an IME
+   in Windows Terminal: the terminal delivers composed text as
+   Unicode, and the byte-wise read mangles and repeats it.
+   _getwch() returns UTF-16 code units regardless of the console
+   code page, so accumulate the line as wide characters, echo
+   with _putwch(), and convert the finished character to
+   Shift_JIS (CP932) for the shared line buffer g_inbuf. */
+static int input_feed_wchar(int c, char *out, int out_size) {
+  static wchar_t pending_high = 0; /* high surrogate awaiting its pair */
+  if (c == 0 || c == 0xE0) {
+    /* Function/arrow key: a scan code follows; swallow and ignore. */
+    (void)_getwch();
+    pending_high = 0;
+    return 0;
+  }
+  if (c == 3) { /* Ctrl+C */
+    return -2;
+  }
+  if (c == '\r' || c == '\n') {
+    pending_high = 0;
+    putchar('\n');
+    g_inbuf[g_inlen] = '\0';
+    snprintf(out, (size_t)out_size, "%s", g_inbuf);
+    g_inlen = 0;
+    return 1;
+  }
+  if (c == 8 || c == 127) { /* backspace / delete */
+    pending_high = 0;
+    if (g_inlen > 0) {
+      /* g_inbuf is Shift_JIS: remove one whole character and
+         erase its console cells (2 for a 2-byte character). */
+      int n = 1;
+      if (g_inlen >= 2 &&
+          sjis_is_lead((unsigned char)g_inbuf[g_inlen - 2]) &&
+          sjis_is_trail((unsigned char)g_inbuf[g_inlen - 1])) {
+        n = 2;
+      }
+      g_inlen -= n;
+      fputs((n == 2) ? "\b \b\b \b" : "\b \b", stdout);
+      fflush(stdout);
+    }
+    return 0;
+  }
+  if (c < 32) {
+    return 0;
+  }
+  {
+    wchar_t wbuf[3];
+    char mb[4];
+    int wn = 0;
+    int mn;
+    if (pending_high) {
+      wbuf[wn++] = pending_high;
+      pending_high = 0;
+    }
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      pending_high = (wchar_t)c; /* wait for the low surrogate */
+      return 0;
+    }
+    wbuf[wn++] = (wchar_t)c;
+    wbuf[wn] = L'\0';
+    mn = WideCharToMultiByte(932, 0, wbuf, wn, mb, (int)sizeof(mb),
+                             NULL, NULL);
+    if (mn <= 0) {
+      return 0; /* not representable in Shift_JIS: drop silently */
+    }
+    if (g_inlen + mn > (int)sizeof(g_inbuf) - 1) {
+      return 0;
+    }
+    memcpy(g_inbuf + g_inlen, mb, (size_t)mn);
+    g_inlen += mn;
+    /* Echo wide so the terminal shows the character itself,
+       independent of the console output code page. */
+    if (wn == 2) {
+      _putwch(wbuf[0]);
+    }
+    _putwch((wchar_t)c);
+    fflush(stdout);
+  }
+  return 0;
+}
+#endif /* _WIN32 */
 
 /* ---------------- stdin handling (best-effort) ---------------- */
 
@@ -250,8 +337,8 @@ static void stdin_restore_flags_posix(int old_flags) {
 static int stdin_poll_line(char *out, int out_size) {
 #if defined(_WIN32)
   while (_kbhit()) {
-    int c = _getch();
-    int r = input_feed_char(c, out, out_size);
+    int c = _getwch();
+    int r = input_feed_wchar(c, out, out_size);
     if (r != 0) {
       return r;
     }
