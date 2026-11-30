@@ -50,6 +50,8 @@ typedef struct {
   char peer_ip[16];
   char peer_nick[OMNI_MAX_NICK * 2];
   int is_initiator;
+  uint32_t pending_get_id; /* offer id of the deferred download
+                              the responder is waiting on */
   char label[64]; /* local encoding */
   /* Script lines, converted to the local encoding at init. */
   char line1[OMNI_DEMO_LINE_MAX];

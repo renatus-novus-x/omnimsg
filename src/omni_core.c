@@ -1333,6 +1333,128 @@ static int x68k_wait_and_serve_once(int timeout_ms) {
 }
 #endif /* __human68k__ */
 
+/* ---------------- deferred downloads ----------------
+   omni_core_get_deferred() queues a download instead of running
+   it inline. The queue exists to protect DISPLAY ORDER around
+   an offer: a frontend that reacts to on_offer by downloading
+   at once (the demo driver does) runs inside the receive drain
+   of omni_core_poll(), and a blocking download there starves
+   the drain - a chat packet sent before the offer but sitting
+   behind it in the socket queue (or reordered in flight) is
+   only delivered after the download, so the frontend's
+   "received the file" report can be displayed before the
+   earlier "I will send a file" line (observed in the demo dry
+   run, 2026-11-30).
+
+   A queued request becomes due only when BOTH hold:
+   - it was queued in an earlier poll cycle than the current
+     one (never in the cycle that queued it), and
+   - it is at least DEFERRED_GET_GRACE_MS old.
+   Due requests run at the end of a poll's drain phase, so every
+   packet that has arrived by then has already been delivered.
+   The cycle condition alone would not bound the reordering
+   window: frontends pump poll() at very different rates (the
+   FLTK GUI every 50 ms, the console in a tight loop), so one
+   cycle can be a millisecond. The grace period makes the
+   covered window explicit and pump-rate independent.
+
+   The entry is popped BEFORE its download starts, so callbacks
+   fired during the download (progress, notices, and the
+   completion callback itself) see a consistent queue and may
+   safely queue further requests; those carry the current cycle
+   number and cannot run until a later cycle - the deferred
+   phase never recurses into itself or into omni_core_poll().
+
+   Scope boundary: this reorders the START of a download only.
+   The transfer itself is the same blocking download_file() as
+   the immediate omni_core_get(); packets arriving DURING a
+   download still wait for it to finish. A non-blocking transfer
+   state machine is future work. */
+#define MAX_DEFERRED_GETS 4
+#define DEFERRED_GET_GRACE_MS 200
+
+typedef struct {
+  struct in_addr host; /* remote offers are keyed by (host, id) */
+  uint32_t id;
+  unsigned long queued_poll; /* g_poll_seq when queued */
+  uint32_t queued_ms;        /* now_ms() when queued */
+} deferred_get_t;
+
+static deferred_get_t g_deferred_gets[MAX_DEFERRED_GETS];
+static int g_deferred_head = 0;  /* index of the oldest entry */
+static int g_deferred_count = 0;
+/* Poll cycle counter, incremented once per omni_core_poll(). */
+static unsigned long g_poll_seq = 0;
+
+/* Append a request. Returns 0 on success, -1 when full. */
+static int deferred_get_enqueue(struct in_addr host, uint32_t id,
+                                unsigned long seq, uint32_t now) {
+  int idx;
+  deferred_get_t *e;
+  if (g_deferred_count >= MAX_DEFERRED_GETS) {
+    return -1;
+  }
+  idx = (g_deferred_head + g_deferred_count) % MAX_DEFERRED_GETS;
+  e = &g_deferred_gets[idx];
+  e->host = host;
+  e->id = id;
+  e->queued_poll = seq;
+  e->queued_ms = now;
+  g_deferred_count++;
+  return 0;
+}
+
+/* Pop the oldest request when it is due in cycle `seq` at time
+   `now` (queued in an earlier cycle AND past the grace period).
+   Returns 1 and fills *out when a request was popped. Only the
+   head is tested: requests run strictly in queue order, and
+   every entry behind the head was queued no earlier, so if the
+   head is not due, none of them is. */
+static int deferred_get_pop_due(unsigned long seq, uint32_t now,
+                                deferred_get_t *out) {
+  deferred_get_t *e;
+  if (g_deferred_count == 0) {
+    return 0;
+  }
+  e = &g_deferred_gets[g_deferred_head];
+  if (e->queued_poll >= seq) {
+    return 0; /* queued this cycle: a full cycle must pass */
+  }
+  if (!time_due(e->queued_ms + DEFERRED_GET_GRACE_MS, now)) {
+    return 0; /* still inside the reordering grace period */
+  }
+  *out = *e;
+  g_deferred_head = (g_deferred_head + 1) % MAX_DEFERRED_GETS;
+  g_deferred_count--;
+  return 1;
+}
+
+static void deferred_gets_clear(void) {
+  g_deferred_head = 0;
+  g_deferred_count = 0;
+}
+
+/* Run every due deferred download, in queue order. Called from
+   omni_core_poll() after the receive drain. The offer is looked
+   up again at execution time (the table may have changed since
+   queueing); a vanished offer completes with result -1. */
+static void process_deferred_gets(void) {
+  deferred_get_t e;
+  while (deferred_get_pop_due(g_poll_seq, now_ms(), &e)) {
+    offer_t *o = offer_find_remote(e.host, e.id);
+    int rc = -1;
+    if (o) {
+      rc = download_file(o);
+    } else {
+      noticef("[error] deferred download: offer id=%u no longer exists",
+              (unsigned)e.id);
+    }
+    if (g_cb.on_download_complete) {
+      g_cb.on_download_complete(g_cb.ud, e.id, rc);
+    }
+  }
+}
+
 /* ---------------- public API ---------------- */
 
 /* Default nickname when the frontend does not supply one: the
@@ -1398,6 +1520,8 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   memset(g_offers, 0, sizeof(g_offers));
   memset(g_peers, 0, sizeof(g_peers));
   memset(g_hello_replies, 0, sizeof(g_hello_replies));
+  deferred_gets_clear();
+  g_poll_seq = 0;
   g_startup_resend_due_ms = 0;
   g_tcp_listen = INVALID_SOCKET;
   g_udp = INVALID_SOCKET;
@@ -1558,6 +1682,9 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
 
 void omni_core_shutdown(void) {
   memset(g_hello_replies, 0, sizeof(g_hello_replies));
+  /* Queued deferred downloads are dropped silently: the process
+     is going away, and their completion callbacks never fire. */
+  deferred_gets_clear();
   g_startup_resend_due_ms = 0;
   if (g_udp != INVALID_SOCKET) {
     sock_close(g_udp);
@@ -1572,6 +1699,8 @@ void omni_core_poll(void) {
   if (!g_ready) {
     return;
   }
+  g_poll_seq++;
+
   /* Presence upkeep: startup re-send (once), periodic hello,
      due hello replies, peer expiry. */
   if (g_startup_resend_due_ms != 0 &&
@@ -1685,6 +1814,12 @@ void omni_core_poll(void) {
     }
   }
 
+  /* Deferred downloads run only now, with the receive queue
+     drained: everything that arrived before this point has been
+     delivered, so no completion report can overtake an earlier
+     chat line that was queued behind its offer. */
+  process_deferred_gets();
+
   /* Serve one TCP file request if present (non-X68000). */
   tcp_server_poll_and_serve();
 }
@@ -1790,6 +1925,28 @@ int omni_core_get(uint32_t id) {
   for (i = 0; i < MAX_OFFERS; i++) {
     if (g_offers[i].used && !g_offers[i].is_local && g_offers[i].id == id) {
       return download_file(&g_offers[i]);
+    }
+  }
+  noticef("[error] unknown offer id=%u", (unsigned)id);
+  return -1;
+}
+
+int omni_core_get_deferred(uint32_t id) {
+  int i;
+  if (!g_ready) {
+    return -1;
+  }
+  for (i = 0; i < MAX_OFFERS; i++) {
+    if (g_offers[i].used && !g_offers[i].is_local && g_offers[i].id == id) {
+      /* Remember the offer by its (host, id) key; the entry
+         itself is looked up again when the download runs. */
+      if (deferred_get_enqueue(g_offers[i].host, id,
+                               g_poll_seq, now_ms()) != 0) {
+        noticef("[error] deferred download queue full (id=%u)",
+                (unsigned)id);
+        return -1;
+      }
+      return 0;
     }
   }
   noticef("[error] unknown offer id=%u", (unsigned)id);

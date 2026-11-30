@@ -51,6 +51,8 @@ enum {
   DEMO_RESP_WAIT1,   /* responder: waiting for the greeting */
   DEMO_RESP_WAIT3,   /* responder: waiting for line 3 */
   DEMO_RESP_WAIT_OFFER, /* responder: waiting for the file offer */
+  DEMO_RESP_WAIT_GET, /* responder: deferred download queued,
+                         waiting for on_download_complete */
   DEMO_RESP_WAIT7,   /* responder: waiting for the closing line */
   DEMO_DONE
 };
@@ -304,7 +306,41 @@ static void dw_offer(void *ud, const omni_offer_info *offer) {
   if (strcmp(offer->host_ip, d->peer_ip) != 0) {
     return; /* not the demo peer */
   }
-  if (omni_core_get(offer->id) == 0) {
+  /* Queue the download with the core instead of running it
+     inline. dw_offer runs inside omni_core_poll()'s receive
+     drain; an inline (blocking) download here starves the
+     drain, so the initiator's "I will send a file" line -
+     sent just before the offer, but possibly still queued
+     behind it in the socket - would only be displayed after
+     the download, i.e. after the receipt line sent below.
+     The deferred download starts only after the drain has
+     delivered everything that arrived, and the receipt line
+     is sent from dw_download_complete, so the display order
+     holds by construction. Progress and result notices still
+     reach the frontend through the other wrapper callbacks. */
+  if (omni_core_get_deferred(offer->id) == 0) {
+    d->pending_get_id = offer->id;
+    d->state = DEMO_RESP_WAIT_GET;
+    d->deadline = now_sec() + DEMO_WAIT_SEC;
+  } else {
+    demo_fail(d, "file download failed");
+  }
+}
+
+/* Completion of the deferred download queued in dw_offer.
+   Fired by the core from inside omni_core_poll(), after that
+   poll's receive drain - the point of the deferral. Only now
+   is the receipt line sent, so it can never be displayed
+   before a chat line that preceded its offer. */
+static void dw_download_complete(void *ud, uint32_t id, int result) {
+  omni_demo *d = (omni_demo *)ud;
+  if (d->real.on_download_complete) {
+    d->real.on_download_complete(d->real.ud, id, result);
+  }
+  if (d->state != DEMO_RESP_WAIT_GET || id != d->pending_get_id) {
+    return;
+  }
+  if (result == 0) {
     if (demo_say(d, d->line6) == 0) {
       d->state = DEMO_RESP_WAIT7;
       d->deadline = now_sec() + DEMO_WAIT_SEC;
@@ -362,6 +398,7 @@ void omni_demo_init(omni_demo *d, const omni_callbacks *real,
   d->wrap.on_notice = dw_notice;
   d->wrap.on_download_progress = dw_progress;
   d->wrap.on_peers_changed = dw_peers;
+  d->wrap.on_download_complete = dw_download_complete;
   d->wrap.ud = d;
 
   d->state = DEMO_WAIT_PEER;

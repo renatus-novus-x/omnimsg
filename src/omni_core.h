@@ -59,6 +59,14 @@ typedef struct {
   void (*on_download_progress)(void *ud, uint64_t done, uint64_t total);
   /* The peer table changed (join, leave, rename). */
   void (*on_peers_changed)(void *ud);
+  /* A deferred download (omni_core_get_deferred) finished;
+     result is 0 on success, -1 on failure. Fires from inside
+     omni_core_poll(), after that poll's receive drain, so any
+     chat that arrived before the download started has already
+     been delivered through on_chat. The immediate
+     omni_core_get() does NOT fire this: its caller receives
+     the result as the return value. May be NULL. */
+  void (*on_download_complete)(void *ud, uint32_t id, int result);
   void *ud;
 } omni_callbacks;
 
@@ -84,11 +92,19 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb);
 void omni_core_shutdown(void);
 
 /* Drive the core once: run presence upkeep, drain pending UDP
-   packets, serve one TCP connection if pending. */
+   packets, execute due deferred downloads, serve one TCP
+   connection if pending. Non-blocking except that a deferred
+   download whose turn has come blocks for its transfer, like
+   omni_core_get() does. */
 void omni_core_poll(void);
 
-/* Broadcast a chat message (local encoding). Returns 0 on
-   success. */
+/* Broadcast a chat message (local encoding). Returns 0 on success.
+   On success the core fires on_chat exactly once with our own
+   nick and address, so every frontend displays the sent line
+   exactly once; frontends must NOT echo sends themselves.
+   Packets that originate from this node (own local address +
+   own nick) are ignored on receive, so the echo is the only
+   display of an own line. */
 int omni_core_send_chat(const char *text);
 
 /* Offer a local file. Returns the new offer's transfer id
@@ -98,6 +114,31 @@ int omni_core_send_offer(const char *path);
 /* Download a remote offer by id (blocking, like /get always was).
    Returns 0 on success. */
 int omni_core_get(uint32_t id);
+
+/* Queue a download of a remote offer by id instead of running
+   it now. Returns 0 when queued, -1 when the id is unknown or
+   the queue is full.
+
+   The download runs inside a LATER omni_core_poll(): never in
+   the poll that queued it, and only once the request is at
+   least ~200 ms old, at the end of that poll's receive drain.
+   A callback (typically on_offer) that starts a download this
+   way therefore cannot starve the drain: a chat packet that
+   was sent before the offer but arrives just after it - queued
+   behind it in the socket, or reordered in flight - is drained
+   and delivered through on_chat before the download begins, so
+   it is displayed before any completion report the frontend
+   sends from on_download_complete. Completion is reported
+   through the on_download_complete callback (the requester has
+   no call frame to return to). Queueing another deferred get
+   from inside on_download_complete is safe; it runs in a later
+   cycle like any other request.
+
+   Scope: the download itself still blocks the event loop once
+   it starts (same transfer code as omni_core_get), so packets
+   arriving DURING a download wait for it to finish. Making
+   transfers non-blocking is future work. */
+int omni_core_get_deferred(uint32_t id);
 
 /* Peer table (for member lists). Count may change between
    calls; re-read after on_peers_changed. */
