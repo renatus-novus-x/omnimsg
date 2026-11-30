@@ -18,6 +18,16 @@ Features:
       * macOS / Linux
       * X68000 (elf2x68k + libsocket, Human68k)
 
+Architecture
+------------
+Three frontends (console, FLTK GUI, SX-Window) drive one
+screen-less core through callbacks; platform differences stay
+in the compat layer under it.
+
+![Architecture](docs/architecture-en.png)
+
+Japanese version: docs/architecture-ja.png
+
 Usage
 -----
 Interactive chat:
@@ -69,9 +79,18 @@ Windows / macOS / Linux:
   cmake -S . -B build
   cmake --build build
 ```
+This builds the console version and, when FLTK 1.3 is found, the
+GUI version (`omnimsg-gui`). The GUI is a single FLTK frontend for
+Windows / macOS / Ubuntu / NetBSD-x68k with a member list, chat
+log, file offer bar and input box (layout modeled on IP Messenger).
+
 X68000 (elf2x68k):
 ```bash
   make -f Makefile.x68k
+```
+SX-Window version (elf2x68k-sx environment required):
+```bash
+  bash sx/build_sx.sh        # produces omnimsg-sx.x
 ```
 Notes (X68000)
 --------------
