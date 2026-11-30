@@ -15,7 +15,7 @@
 */
 
 #define main omnimsg_app_main
-#include "../src/omnimsg.c"
+#include "../src/omni_core.c"
 #undef main
 
 #include <sys/wait.h>

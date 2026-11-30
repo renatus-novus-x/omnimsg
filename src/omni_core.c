@@ -1,0 +1,1361 @@
+/*
+  omni_core.c
+  Omni Messenger (omnimsg) - UI-independent core. See omni_core.h.
+
+  This is the protocol/transfer half of the original omnimsg.c,
+  with all printing replaced by callbacks and all input removed.
+  The console frontend (omnimsg.c) reproduces the classic
+  interactive behaviour on top of this API.
+
+  Wire protocol (docs/protocol.md):
+    chat     OM1|<nick>|<text>
+    offer    OM2O|<nick>|<id>|<tcp_port>|<name>|<size>
+    presence OM0|<nick>            (hello; also learned from OM1/OM2O)
+    TCP      "OM2G"+u32 id / "OM2D"+u32 id+u64 size+u16 len+name+data
+  All wire text is Shift_JIS; integers in the TCP header are
+  big-endian and encoded byte by byte (net_serialize.h).
+*/
+
+/* gethostname() needs the default feature set under -std=c99. */
+#if !defined(_WIN32) && !defined(__human68k__) && !defined(_DEFAULT_SOURCE)
+  #define _DEFAULT_SOURCE 1
+#endif
+
+#include "omni_core.h"
+#include "net_compat.h"
+#include "net_serialize.h"
+#include "sjis.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if defined(_WIN32)
+  #include <windows.h>
+#else
+  #include <unistd.h>
+  #include <poll.h>
+  #include <signal.h>
+#endif
+
+#if defined(__human68k__)
+  #include <x68k/iocs.h>
+#endif
+
+#define DEFAULT_PORT 24250
+#define MAX_NICK OMNI_MAX_NICK
+#define MAX_TEXT OMNI_MAX_TEXT
+#define MAX_PKT  768
+#define MAX_OFFERS OMNI_MAX_OFFERS
+#define MAX_PEERS OMNI_MAX_PEERS
+#define OM_MAX_PATH 260
+
+#define HELLO_INTERVAL_SEC 45
+#define PEER_EXPIRE_SEC 135
+
+typedef struct {
+  int used;
+  int is_local; /* 1 if we can serve this file */
+  uint32_t id;
+  uint16_t tcp_port;
+  struct in_addr host;
+  char nick[MAX_NICK];
+  char name[MAX_TEXT];
+  char path[OM_MAX_PATH];
+  uint64_t size;
+} offer_t;
+
+/* ---------------- core state ---------------- */
+
+static omni_callbacks g_cb;
+static int g_ready = 0;
+static sock_t g_udp = INVALID_SOCKET;
+static offer_t g_offers[MAX_OFFERS];
+static sock_t g_tcp_listen = INVALID_SOCKET;
+/* The one broadcast destination, built in omni_core_init()
+   from cfg->broadcast (default 255.255.255.255). */
+static struct sockaddr_in g_dest;
+static char g_nick_wire[MAX_NICK];
+static char g_nick_local[OMNI_MAX_NICK * 2];
+static uint16_t g_tcp_port = 0;
+static omni_peer_info g_peers[MAX_PEERS];
+static omni_offer_info g_offer_view[MAX_OFFERS];
+static time_t g_last_hello = 0;
+
+/* ---------------- notice helper ---------------- */
+
+static void noticef(const char *fmt, ...) {
+  char buf[MAX_TEXT * 2 + 256];
+  va_list ap;
+  if (!g_cb.on_notice) {
+    return;
+  }
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  g_cb.on_notice(g_cb.ud, buf);
+}
+
+/* ---------------- small helpers ---------------- */
+
+static const char *file_basename(const char *path) {
+  const char *base = path ? path : "file";
+  /* Shift_JIS aware: a '\\' byte can be the trail byte of a
+     2-byte character in the file name itself, so walk character
+     by character and only test bytes at character boundaries. */
+  for (const char *p = base; p && *p; p += sjis_char_len(p)) {
+    if (*p == '/' || *p == '\\' || *p == ':') {
+      base = p + 1;
+    }
+  }
+  return (base && *base) ? base : "file";
+}
+
+static int parse_ipv4(const char *s, uint32_t *out_addr_be) {
+  /* inet_addr() returns INADDR_NONE on failure, but 255.255.255.255 is also INADDR_NONE. */
+  if (!s || !out_addr_be) {
+    return -1;
+  }
+  uint32_t a = (uint32_t)inet_addr(s);
+  if (a == (uint32_t)INADDR_NONE && strcmp(s, "255.255.255.255") != 0) {
+    return -1;
+  }
+  *out_addr_be = a;
+  return 0;
+}
+
+/* Send one text packet to the broadcast destination. */
+static int send_broadcast_pkt(sock_t sock, const char *pkt) {
+  if (sendto(sock, pkt, (int)strlen(pkt), 0,
+             (const struct sockaddr *)&g_dest,
+             (socklen_t)sizeof(g_dest)) < 0) {
+    return -1;
+  }
+  return 0;
+}
+
+/* Copy src into dst, truncating at dst_size - 1 bytes. The cut
+   may split a character; callers that care follow up with
+   text_truncate_local() / sjis_truncate(). */
+static void copy_bounded(char *dst, int dst_size, const char *src) {
+  int n = (int)strlen(src);
+  if (n > dst_size - 1) {
+    n = dst_size - 1;
+  }
+  memcpy(dst, src, (size_t)n);
+  dst[n] = '\0';
+}
+
+/* ---------------- chat protocol ----------------
+   Packet: OM1|<nick>|<text>   (nick and text are Shift_JIS)
+*/
+
+static void format_chat_packet(char *out, int out_size,
+                               const char *nick, const char *text) {
+  if (!out || out_size <= 0) {
+    return;
+  }
+  if (!nick) {
+    nick = "anon";
+  }
+  if (!text) {
+    text = "";
+  }
+  /* Strip CR/LF from text. */
+  char tmp[MAX_TEXT];
+  int j = 0;
+  for (int i = 0; text[i] && j < (int)sizeof(tmp) - 1; i++) {
+    char c = text[i];
+    if (c == '\r' || c == '\n') {
+      continue;
+    }
+    tmp[j++] = c;
+  }
+  tmp[j] = '\0';
+  snprintf(out, (size_t)out_size, "OM1|%s|%s", nick, tmp);
+}
+
+static int parse_chat_packet(const char *pkt,
+                             char *nick_out, int nick_out_size,
+                             char *text_out, int text_out_size) {
+  if (!pkt || !nick_out || !text_out || nick_out_size <= 0 || text_out_size <= 0) {
+    return -1;
+  }
+  nick_out[0] = '\0';
+  text_out[0] = '\0';
+
+  if (strncmp(pkt, "OM1|", 4) != 0) {
+    return -1;
+  }
+
+  const char *p = pkt + 4;
+  /* The nickname is Shift_JIS: a '|' byte can be the trail byte
+     of a 2-byte character, so the separator must be searched at
+     character boundaries only. */
+  const char *bar = sjis_strchr(p, '|');
+  if (!bar) {
+    return -1;
+  }
+
+  int nlen = (int)(bar - p);
+  if (nlen <= 0) {
+    return -1;
+  }
+  if (nlen >= nick_out_size) {
+    nlen = nick_out_size - 1;
+  }
+  memcpy(nick_out, p, (size_t)nlen);
+  nick_out[nlen] = '\0';
+  sjis_truncate(nick_out, (size_t)(nick_out_size - 1));
+
+  p = bar + 1;
+  int tlen = (int)strlen(p);
+  if (tlen >= text_out_size) {
+    tlen = text_out_size - 1;
+  }
+  memcpy(text_out, p, (size_t)tlen);
+  text_out[tlen] = '\0';
+  sjis_truncate(text_out, (size_t)(text_out_size - 1));
+  return 0;
+}
+
+/* ---------------- presence (OM0) ----------------
+   Packet: OM0|<nick>   (nick is Shift_JIS)
+   Broadcast at startup and then every HELLO_INTERVAL_SEC.
+   Peers are also learned from any OM1/OM2O packet, so a peer
+   that only chats still appears. Peers expire after
+   PEER_EXPIRE_SEC without any packet.
+*/
+
+static int parse_hello_packet(const char *pkt,
+                              char *nick_out, int nick_out_size) {
+  if (!pkt || strncmp(pkt, "OM0|", 4) != 0) {
+    return -1;
+  }
+  const char *p = pkt + 4;
+  int nlen = (int)strlen(p);
+  if (nlen <= 0) {
+    return -1;
+  }
+  if (nlen >= nick_out_size) {
+    nlen = nick_out_size - 1;
+  }
+  memcpy(nick_out, p, (size_t)nlen);
+  nick_out[nlen] = '\0';
+  sjis_truncate(nick_out, (size_t)(nick_out_size - 1));
+  return 0;
+}
+
+/* Record (or refresh) a peer. Peers are keyed by address: a
+   second instance on the same host overwrites the first one's
+   nick here. */
+static void peer_touch(const char *ip, const char *nick_local) {
+  int i;
+  int free_idx = -1;
+  if (!ip || !nick_local || !nick_local[0]) {
+    return;
+  }
+  for (i = 0; i < MAX_PEERS; i++) {
+    if (!g_peers[i].ip[0]) {
+      if (free_idx < 0) free_idx = i;
+      continue;
+    }
+    if (strcmp(g_peers[i].ip, ip) == 0) {
+      if (strcmp(g_peers[i].nick, nick_local) != 0) {
+        copy_bounded(g_peers[i].nick, (int)sizeof(g_peers[i].nick), nick_local);
+        text_truncate_local(g_peers[i].nick, (int)sizeof(g_peers[i].nick) - 1);
+        if (g_cb.on_peers_changed) {
+          g_cb.on_peers_changed(g_cb.ud);
+        }
+      }
+      g_peers[i].last_seen = (long)time(NULL);
+      return;
+    }
+  }
+  if (free_idx < 0) {
+    return; /* table full: drop silently, chat still works */
+  }
+  memset(&g_peers[free_idx], 0, sizeof(g_peers[free_idx]));
+  copy_bounded(g_peers[free_idx].ip, (int)sizeof(g_peers[free_idx].ip), ip);
+  copy_bounded(g_peers[free_idx].nick, (int)sizeof(g_peers[free_idx].nick), nick_local);
+  text_truncate_local(g_peers[free_idx].nick, (int)sizeof(g_peers[free_idx].nick) - 1);
+  g_peers[free_idx].last_seen = (long)time(NULL);
+  if (g_cb.on_peers_changed) {
+    g_cb.on_peers_changed(g_cb.ud);
+  }
+}
+
+static void peers_expire(void) {
+  time_t now = time(NULL);
+  int changed = 0;
+  int i;
+  for (i = 0; i < MAX_PEERS; i++) {
+    if (g_peers[i].ip[0] &&
+        (long)now - g_peers[i].last_seen > PEER_EXPIRE_SEC) {
+      g_peers[i].ip[0] = '\0';
+      g_peers[i].nick[0] = '\0';
+      changed = 1;
+    }
+  }
+  if (changed && g_cb.on_peers_changed) {
+    g_cb.on_peers_changed(g_cb.ud);
+  }
+}
+
+static void send_hello(void) {
+  char pkt[MAX_PKT];
+  if (g_udp == INVALID_SOCKET) {
+    return;
+  }
+  snprintf(pkt, sizeof(pkt), "OM0|%s", g_nick_wire);
+  (void)send_broadcast_pkt(g_udp, pkt);
+  g_last_hello = time(NULL);
+}
+
+/* ---------------- file offer protocol ----------------
+   UDP Offer (text; nick and name are Shift_JIS):
+     OM2O|<nick>|<id>|<tcp_port>|<name>|<size>
+   TCP Request (binary):
+     "OM2G" + u32(id_be)
+
+   TCP Response header (binary):
+     "OM2D" + u32(id_be) + u64(size_be) + u16(name_len_be) + name + data
+*/
+
+static uint32_t gen_xfer_id(void) {
+  uint32_t t = (uint32_t)time(NULL);
+  uint32_t r = (uint32_t)rand();
+  return (t ^ (r << 16) ^ (r >> 7)) | 1u;
+}
+
+/* Returns 0 on success and stores the size (which may legitimately
+   be 0 for an empty file), -1 if the file cannot be opened/measured. */
+static int get_file_size_bytes(const char *path, uint64_t *out_size) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp) {
+    return -1;
+  }
+  if (fseek(fp, 0, SEEK_END) != 0) {
+    fclose(fp);
+    return -1;
+  }
+  long sz = ftell(fp);
+  fclose(fp);
+  if (sz < 0) {
+    return -1;
+  }
+  *out_size = (uint64_t)(unsigned long)sz;
+  return 0;
+}
+
+static void make_safe_filename(const char *in, char *out, int out_size) {
+  int j = 0;
+  if (!out || out_size <= 0) {
+    return;
+  }
+  out[0] = '\0';
+  if (!in) {
+    snprintf(out, (size_t)out_size, "recv_file");
+    return;
+  }
+  /* Shift_JIS aware: 2-byte characters are copied verbatim. The
+     separator bytes this function replaces ('\\' 0x5C, '|' 0x7C)
+     can also appear as trail bytes, so sanitizing byte by byte
+     would corrupt names. Only single-byte characters at
+     character boundaries are tested. (On POSIX the input is
+     UTF-8; its multi-byte sequences never contain these ASCII
+     bytes, so the same walk is safe there too.) */
+  for (int i = 0; in[i] && j < out_size - 1;) {
+    int n = sjis_char_len(in + i);
+    if (n == 2) {
+      if (j + 2 > out_size - 1) {
+        break;
+      }
+      out[j++] = in[i];
+      out[j++] = in[i + 1];
+      i += 2;
+      continue;
+    }
+    {
+      char c = in[i];
+      if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+        c = '_';
+      }
+      if ((unsigned char)c < 32) {
+        c = '_';
+      }
+      out[j++] = c;
+      i += 1;
+    }
+  }
+  out[j] = '\0';
+  if (out[0] == '\0') {
+    snprintf(out, (size_t)out_size, "recv_file");
+  }
+}
+
+/* Local offers are keyed by id alone. Remote offers are keyed by
+   (sender host, id): different hosts may use the same id, and an id
+   alone must never let a remote offer overwrite a local one. */
+static offer_t *offer_find_local(uint32_t id) {
+  for (int i = 0; i < MAX_OFFERS; i++) {
+    if (g_offers[i].used && g_offers[i].is_local && g_offers[i].id == id) {
+      return &g_offers[i];
+    }
+  }
+  return NULL;
+}
+
+static offer_t *offer_find_remote(struct in_addr host, uint32_t id) {
+  for (int i = 0; i < MAX_OFFERS; i++) {
+    if (g_offers[i].used && !g_offers[i].is_local &&
+        g_offers[i].id == id &&
+        g_offers[i].host.s_addr == host.s_addr) {
+      return &g_offers[i];
+    }
+  }
+  return NULL;
+}
+
+static offer_t *offer_alloc(void) {
+  for (int i = 0; i < MAX_OFFERS; i++) {
+    if (!g_offers[i].used) {
+      memset(&g_offers[i], 0, sizeof(g_offers[i]));
+      g_offers[i].used = 1;
+      return &g_offers[i];
+    }
+  }
+  return NULL;
+}
+
+static int offer_add_local(const char *nick, const char *path, uint32_t id, uint16_t tcp_port) {
+  uint64_t size = 0;
+  offer_t *o;
+  if (get_file_size_bytes(path, &size) != 0) {
+    return -1;
+  }
+  o = offer_find_local(id);
+  if (!o) {
+    o = offer_alloc();
+  }
+  if (!o) {
+    noticef("[warn] offer table full");
+    return -1;
+  }
+  if (!path || strlen(path) >= sizeof(o->path)) {
+    return -1; /* path too long for the X68000-friendly limit */
+  }
+  o->is_local = 1;
+  o->id = id;
+  o->tcp_port = tcp_port;
+  o->host.s_addr = htonl(INADDR_ANY);
+  snprintf(o->nick, sizeof(o->nick), "%s", nick ? nick : "anon");
+  memcpy(o->path, path, strlen(path) + 1);
+  snprintf(o->name, sizeof(o->name), "%s", file_basename(path));
+  o->size = size;
+  return 0;
+}
+
+static void offer_add_remote(const char *nick, struct in_addr host, uint32_t id, uint16_t tcp_port,
+                             const char *name, uint64_t size) {
+  offer_t *o;
+  /* Our own broadcast offer loops back to us: it is already in the
+     table as a local offer and must not be duplicated/overwritten. */
+  if (offer_find_local(id)) {
+    return;
+  }
+  o = offer_find_remote(host, id);
+  if (!o) {
+    o = offer_alloc();
+  }
+  if (!o) {
+    noticef("[warn] offer table full");
+    return;
+  }
+  o->is_local = 0;
+  o->id = id;
+  o->tcp_port = tcp_port;
+  o->host = host;
+  /* nick and name arrive in local encoding (converted by the
+     caller). If they have to be shortened, the cut must land on
+     a character boundary, never inside one. */
+  copy_bounded(o->nick, (int)sizeof(o->nick), nick ? nick : "anon");
+  text_truncate_local(o->nick, (int)sizeof(o->nick) - 1);
+  copy_bounded(o->name, (int)sizeof(o->name), name ? name : "file");
+  text_truncate_local(o->name, (int)sizeof(o->name) - 1);
+  o->size = size;
+}
+
+static int udp_send_offer(sock_t udp_sock,
+                          const char *nick, uint32_t id, uint16_t tcp_port,
+                          const char *name, uint64_t size) {
+  char msg[MAX_PKT];
+  char name_wire[MAX_TEXT];
+  /* nick arrives in wire format; the file name arrives in local
+     encoding and is converted to Shift_JIS for the packet. */
+  text_local_to_wire(name ? name : "file", name_wire, (int)sizeof(name_wire));
+  snprintf(msg, sizeof(msg), "OM2O|%s|%u|%u|%s|%llu",
+           nick ? nick : "anon",
+           (unsigned)id,
+           (unsigned)tcp_port,
+           name_wire,
+           (unsigned long long)size);
+  return send_broadcast_pkt(udp_sock, msg);
+}
+
+static int parse_offer_msg(const char *pkt,
+                           char *nick_out, int nick_out_size,
+                           uint32_t *id_out,
+                           uint16_t *tcp_port_out,
+                           char *name_out, int name_out_size,
+                           uint64_t *size_out) {
+  if (!pkt || strncmp(pkt, "OM2O|", 5) != 0) {
+    return -1;
+  }
+
+  /* Fields are separated by '|' at Shift_JIS character
+     boundaries. The nick and the file name may contain 2-byte
+     characters whose trail byte is 0x7C, so field boundaries are
+     measured with sjis_field_len(), never with a byte-wise scan.
+     Numeric fields must be non-empty, digits only, and in range;
+     anything else means a malformed (or hostile) packet. */
+  {
+    const char *f = pkt + 5;
+    const char *end = NULL;
+    int flen = 0;
+    char tmp[64];
+
+    /* nick */
+    flen = sjis_field_len(f, &end);
+    if (*end != '|' || flen <= 0) return -1;
+    if (flen >= nick_out_size) flen = nick_out_size - 1;
+    memcpy(nick_out, f, (size_t)flen);
+    nick_out[flen] = '\0';
+    sjis_truncate(nick_out, (size_t)(nick_out_size - 1));
+
+    /* id */
+    f = end + 1;
+    flen = sjis_field_len(f, &end);
+    if (*end != '|' || flen <= 0 || flen >= (int)sizeof(tmp)) return -1;
+    memcpy(tmp, f, (size_t)flen);
+    tmp[flen] = '\0';
+    for (int i = 0; i < flen; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
+    {
+      unsigned long v = strtoul(tmp, NULL, 10);
+      if (v == 0 || v > 0xFFFFFFFFUL) return -1;
+      *id_out = (uint32_t)v;
+    }
+
+    /* tcp port */
+    f = end + 1;
+    flen = sjis_field_len(f, &end);
+    if (*end != '|' || flen <= 0 || flen >= (int)sizeof(tmp)) return -1;
+    memcpy(tmp, f, (size_t)flen);
+    tmp[flen] = '\0';
+    for (int i = 0; i < flen; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
+    {
+      unsigned long v = strtoul(tmp, NULL, 10);
+      if (v < 1 || v > 65535) return -1;
+      *tcp_port_out = (uint16_t)v;
+    }
+
+    /* name (control bytes are rejected; a byte < 32 can never be
+       a trail byte, so this byte-wise test is safe) */
+    f = end + 1;
+    flen = sjis_field_len(f, &end);
+    if (*end != '|' || flen <= 0) return -1;
+    for (int i = 0; i < flen; i++) { if ((unsigned char)f[i] < 32) return -1; }
+    if (flen >= name_out_size) flen = name_out_size - 1;
+    memcpy(name_out, f, (size_t)flen);
+    name_out[flen] = '\0';
+    sjis_truncate(name_out, (size_t)(name_out_size - 1));
+
+    /* size (last field; a further '|' ends it, as before) */
+    f = end + 1;
+    flen = sjis_field_len(f, &end);
+    if (flen <= 0 || flen >= (int)sizeof(tmp)) return -1;
+    memcpy(tmp, f, (size_t)flen);
+    tmp[flen] = '\0';
+    for (int i = 0; i < flen; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
+    *size_out = (uint64_t)strtoull(tmp, NULL, 10);
+  }
+
+  return 0;
+}
+
+/* ---------------- TCP file serving / downloading ---------------- */
+
+/* Send the OM2D response stream for a local offer over an
+   already-connected socket: header + name + file bytes. */
+static int serve_send_stream(sock_t client, offer_t *o) {
+  FILE *fp = fopen(o->path, "rb");
+  if (!fp) {
+    return -1;
+  }
+
+  /* The name travels in Shift_JIS; o->name is in local encoding. */
+  char name_wire[MAX_TEXT];
+  text_local_to_wire(o->name, name_wire, (int)sizeof(name_wire));
+  uint16_t name_len = (uint16_t)strlen(name_wire);
+
+  /* Response header, encoded byte by byte (alignment-safe). */
+  uint8_t hdr[18];
+  memcpy(hdr + 0, "OM2D", 4);
+  write_be32(hdr + 4, o->id);
+  write_be64(hdr + 8, o->size);
+  write_be16(hdr + 16, name_len);
+
+  if (sock_send_all(client, hdr, (int)sizeof(hdr)) < 0) {
+    fclose(fp);
+    return -1;
+  }
+  if (sock_send_all(client, name_wire, (int)name_len) < 0) {
+    fclose(fp);
+    return -1;
+  }
+
+  uint8_t buf[1024];
+  uint64_t remain = o->size;
+  while (remain > 0) {
+    size_t chunk = (remain > sizeof(buf)) ? sizeof(buf) : (size_t)remain;
+    size_t n = fread(buf, 1, chunk, fp);
+    if (n == 0) {
+      fclose(fp);
+      return -1;
+    }
+    if (sock_send_all(client, buf, (int)n) < 0) {
+      fclose(fp);
+      return -1;
+    }
+    remain -= (uint64_t)n;
+  }
+
+  if (fclose(fp) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
+static int serve_file_once(sock_t client) {
+  /* Request: "OM2G" + u32(id_be) */
+  uint8_t req[8];
+  if (sock_recv_all(client, req, (int)sizeof(req)) < 0) {
+    return -1;
+  }
+  if (memcmp(req, "OM2G", 4) != 0) {
+    return -1;
+  }
+  uint32_t id = read_be32(req + 4);
+
+  offer_t *o = offer_find_local(id);
+  if (!o) {
+    return -1;
+  }
+  return serve_send_stream(client, o);
+}
+
+static int download_file(const offer_t *o) {
+  if (!o) return -1;
+
+  sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s == INVALID_SOCKET) {
+    return -1;
+  }
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(o->tcp_port);
+  addr.sin_addr = o->host;
+
+  noticef("[info] connecting to %s:%u ...", inet_ntoa(o->host), (unsigned)o->tcp_port);
+  if (connect(s, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) == SOCKET_ERROR) {
+    noticef("[error] connect failed");
+    sock_close(s);
+    return -1;
+  }
+
+  uint8_t req[8];
+  memcpy(req, "OM2G", 4);
+  write_be32(req + 4, o->id);
+
+  if (sock_send_all(s, req, (int)sizeof(req)) < 0) {
+    noticef("[error] request send failed");
+    sock_close(s);
+    return -1;
+  }
+
+  uint8_t resp[18];
+  if (sock_recv_all(s, resp, (int)sizeof(resp)) < 0) {
+    noticef("[error] response header recv failed");
+    sock_close(s);
+    return -1;
+  }
+  if (memcmp(resp, "OM2D", 4) != 0) {
+    noticef("[error] bad response");
+    sock_close(s);
+    return -1;
+  }
+
+  uint32_t rid = read_be32(resp + 4);
+  uint64_t fsize = read_be64(resp + 8);
+  uint16_t nlen = read_be16(resp + 16);
+
+  if (rid != o->id || nlen == 0 || nlen > 512) {
+    noticef("[error] mismatched response");
+    sock_close(s);
+    return -1;
+  }
+
+  /* The TCP response must agree with the UDP offer. */
+  if (fsize != o->size) {
+    noticef("[error] size mismatch: offer=%llu response=%llu",
+            (unsigned long long)o->size, (unsigned long long)fsize);
+    sock_close(s);
+    return -1;
+  }
+
+  char name_wire[513];
+  memset(name_wire, 0, sizeof(name_wire));
+  if (sock_recv_all(s, name_wire, (int)nlen) < 0) {
+    noticef("[error] name recv failed");
+    sock_close(s);
+    return -1;
+  }
+  name_wire[nlen] = '\0';
+
+  /* The name arrives in Shift_JIS; from here on it is a local
+     file name and is handled in the local encoding. */
+  char name[MAX_TEXT * 2];
+  text_wire_to_local(name_wire, name, (int)sizeof(name));
+
+  char safe[520];
+  make_safe_filename(name, safe, (int)sizeof(safe));
+
+  /* Build the local names. Never overwrite an existing file: the
+     first choice is recv_<name>, then recv_<base>_1<ext>,
+     recv_<base>_2<ext>, ... The transfer goes to a temporary file
+     first and is renamed only when it completes, so a failed
+     transfer never leaves a complete-looking file behind.
+     The names must stay valid on Human68k too: a single dot, a
+     name part of at most 18 characters and an extension of at
+     most 3. Appending the counter or the temporary suffix after
+     the extension (recv_<name>.1 / recv_<name>.part) breaks that
+     rule whenever the offered name has an extension - verified
+     on XEiJ + hfsnet 2026-11-27, where creating
+     "recv_winfile.bin.part" failed outright. So the counter goes
+     before the extension and the temporary name is
+     recv_<base>.prt. */
+  char base[520];
+  char ext[64];
+  {
+    const char *dot = strrchr(safe, '.');
+    if (dot && dot != safe && (size_t)(dot - safe) < sizeof(base) &&
+        strlen(dot) < sizeof(ext)) {
+      memcpy(base, safe, (size_t)(dot - safe));
+      base[dot - safe] = '\0';
+      strcpy(ext, dot);
+    } else {
+      snprintf(base, sizeof(base), "%s", safe);
+      ext[0] = '\0';
+    }
+  }
+#if defined(__human68k__)
+  /* Keep "recv_" + base + "_99" within the 18-character name
+     limit, and the extension within 3 characters (plus the dot).
+     Truncate at a character boundary: cutting a Shift_JIS name
+     at a fixed byte offset could split a 2-byte character. */
+  sjis_truncate(base, 10);
+  sjis_truncate(ext, 4);
+#endif
+
+  char outname[600];
+  {
+    int n_try;
+    int found = 0;
+    for (n_try = 0; n_try < 100 && !found; n_try++) {
+      FILE *probe;
+      if (n_try == 0) {
+        snprintf(outname, sizeof(outname), "recv_%s%s", base, ext);
+      } else {
+        snprintf(outname, sizeof(outname), "recv_%s_%d%s", base, n_try, ext);
+      }
+      probe = fopen(outname, "rb");
+      if (!probe) {
+        found = 1;
+      } else {
+        fclose(probe);
+      }
+    }
+    if (!found) {
+      noticef("[error] too many existing files for %s", safe);
+      sock_close(s);
+      return -1;
+    }
+  }
+
+  char partname[640];
+  snprintf(partname, sizeof(partname), "recv_%s.prt", base);
+
+  FILE *fp = fopen(partname, "wb");
+  if (!fp) {
+    noticef("[error] cannot open output file: %s", partname);
+    sock_close(s);
+    return -1;
+  }
+
+  noticef("[info] receiving %s (%llu bytes) -> %s",
+          name, (unsigned long long)fsize, outname);
+
+  uint8_t buf[1024];
+  uint64_t remain = fsize;
+  uint64_t done = 0;
+  int io_failed = 0;
+  while (remain > 0) {
+    int want = (remain > sizeof(buf)) ? (int)sizeof(buf) : (int)remain;
+    int n = (int)recv(s, (char *)buf, (size_t)want, 0);
+    if (n <= 0) {
+      io_failed = 1;
+      break;
+    }
+    if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+      io_failed = 1;
+      break;
+    }
+    remain -= (uint64_t)n;
+    done += (uint64_t)n;
+
+    if (((done & 0xFFFF) == 0 || remain == 0) && g_cb.on_download_progress) {
+      g_cb.on_download_progress(g_cb.ud, done, fsize);
+    }
+  }
+  if (fclose(fp) != 0) {
+    io_failed = 1;
+  }
+
+  if (io_failed) {
+    remove(partname);
+    noticef("[error] transfer failed; partial file removed");
+    sock_close(s);
+    return -1;
+  }
+
+  if (rename(partname, outname) != 0) {
+    remove(partname);
+    noticef("[error] cannot rename %s to %s", partname, outname);
+    sock_close(s);
+    return -1;
+  }
+  noticef("[info] download complete: %s", outname);
+  sock_close(s);
+  return 0;
+}
+
+static int tcp_server_start(uint16_t tcp_port) {
+  sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s == INVALID_SOCKET) {
+    return -1;
+  }
+
+  #ifdef SO_REUSEADDR
+  {
+    int yes = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (socklen_t)sizeof(yes));
+  }
+  #endif
+
+  struct sockaddr_in local;
+  memset(&local, 0, sizeof(local));
+  local.sin_family = AF_INET;
+  local.sin_addr.s_addr = htonl(INADDR_ANY);
+  local.sin_port = htons(tcp_port);
+
+  if (bind(s, (struct sockaddr *)&local, (socklen_t)sizeof(local)) == SOCKET_ERROR) {
+    sock_close(s);
+    return -1;
+  }
+  if (listen(s, 4) == SOCKET_ERROR) {
+    sock_close(s);
+    return -1;
+  }
+
+  (void)sock_set_nonblock(s);
+  g_tcp_listen = s;
+  return 0;
+}
+
+static void tcp_server_stop(void) {
+  if (g_tcp_listen != INVALID_SOCKET) {
+    sock_close(g_tcp_listen);
+    g_tcp_listen = INVALID_SOCKET;
+  }
+}
+
+static void tcp_server_poll_and_serve(void) {
+  if (g_tcp_listen == INVALID_SOCKET) {
+    return;
+  }
+
+#if defined(__human68k__)
+  /* X68000: the TCP listener is started on demand inside
+     /send (see x68k_wait_and_serve_once below), and this
+     function is called with no listener outside that wait.
+     Nothing to do here. */
+  return;
+#elif defined(_WIN32)
+  {
+    struct sockaddr_in cli;
+    socklen_t cl = (socklen_t)sizeof(cli);
+    sock_t c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
+    if (c == INVALID_SOCKET) {
+      return;
+    }
+    noticef("[info] file connection from %s", inet_ntoa(cli.sin_addr));
+    (void)sock_set_block(c); /* Winsock accept() inherits non-blocking */
+    (void)serve_file_once(c);
+    sock_close(c);
+  }
+#else
+  /* The listen socket is non-blocking, but poll() tells us a
+     connection is really pending before we call accept(). */
+  {
+    struct pollfd pfd;
+    pfd.fd = (int)g_tcp_listen;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) {
+      return;
+    }
+  }
+  {
+    struct sockaddr_in cli;
+    socklen_t cl = (socklen_t)sizeof(cli);
+    sock_t c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
+    if (c == INVALID_SOCKET) {
+      return;
+    }
+    noticef("[info] file connection from %s", inet_ntoa(cli.sin_addr));
+    (void)sock_set_block(c);
+    (void)serve_file_once(c);
+    sock_close(c);
+  }
+#endif
+}
+
+#if defined(__human68k__)
+/* X68000 one-shot serve wait, called from send_offer with the
+   on-demand listener running: poll the listen socket for one
+   receiver, serve it, and report. Bounded by timeout_ms. */
+static int x68k_wait_and_serve_once(int timeout_ms) {
+  int waited = 0;
+  if (g_tcp_listen == INVALID_SOCKET) {
+    return -1;
+  }
+  while (waited < timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = (int)g_tcp_listen;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 200) > 0 && (pfd.revents & POLLIN)) {
+      struct sockaddr_in cli;
+      socklen_t cl = (socklen_t)sizeof(cli);
+      sock_t c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
+      if (c != INVALID_SOCKET) {
+        int rc;
+        noticef("[info] file connection from %s", inet_ntoa(cli.sin_addr));
+        (void)sock_set_block(c);
+        rc = serve_file_once(c);
+        sock_close(c);
+        return rc;
+      }
+    }
+    waited += 200;
+  }
+  noticef("[error] no receiver connected within %d seconds",
+          timeout_ms / 1000);
+  return -1;
+}
+#endif /* __human68k__ */
+
+/* ---------------- public API ---------------- */
+
+int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
+  const char *nick = (cfg && cfg->nick && cfg->nick[0]) ? cfg->nick : "anon";
+  int port = (cfg && cfg->port) ? cfg->port : DEFAULT_PORT;
+
+  memset(&g_cb, 0, sizeof(g_cb));
+  if (cb) {
+    g_cb = *cb;
+  }
+  memset(g_offers, 0, sizeof(g_offers));
+  memset(g_peers, 0, sizeof(g_peers));
+  g_tcp_listen = INVALID_SOCKET;
+  g_udp = INVALID_SOCKET;
+  g_ready = 0;
+
+  if (port < 1 || port > 65534) {
+    noticef("Invalid port number: %d (must be 1-65534)", port);
+    return -1;
+  }
+
+  /* Nickname: converted to the wire format (Shift_JIS) once,
+     here. The limit is 1..MAX_NICK-1 bytes on the wire, with no
+     '|' at a character boundary (packet separator), no control
+     characters, and no broken 2-byte characters. A '|' that is
+     the trail byte of a 2-byte character is fine. */
+  {
+    char nick_conv[MAX_NICK * 2];
+    text_local_to_wire(nick, nick_conv, (int)sizeof(nick_conv));
+    if (nick_conv[0] == '\0' || strlen(nick_conv) >= MAX_NICK ||
+        sjis_check_text(nick_conv, 1) != 0) {
+      return -2;
+    }
+    strcpy(g_nick_wire, nick_conv);
+    copy_bounded(g_nick_local, (int)sizeof(g_nick_local), nick);
+    text_truncate_local(g_nick_local, (int)sizeof(g_nick_local) - 1);
+  }
+
+  srand((unsigned)time(NULL));
+
+#if !defined(_WIN32) && !defined(__human68k__)
+  /* A disconnected TCP peer must not kill the process with SIGPIPE;
+     send() should return an error instead. */
+  signal(SIGPIPE, SIG_IGN);
+#endif
+
+  if (net_init() != 0) {
+    noticef("net_init() failed");
+    return -1;
+  }
+
+  g_udp = socket(AF_INET, SOCK_DGRAM, 0);
+  if (g_udp == INVALID_SOCKET) {
+    noticef("socket() failed: %s", net_last_error_str());
+    net_cleanup();
+    return -1;
+  }
+
+  /* Best-effort socket options (guarded for X68000/libsocket). */
+  {
+    int yes = 1;
+    #ifdef SO_REUSEADDR
+      (void)setsockopt(g_udp, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (socklen_t)sizeof(yes));
+    #endif
+    #ifdef SO_REUSEPORT
+      (void)setsockopt(g_udp, SOL_SOCKET, SO_REUSEPORT, (const char *)&yes, (socklen_t)sizeof(yes));
+    #endif
+    #ifdef SO_BROADCAST
+      (void)setsockopt(g_udp, SOL_SOCKET, SO_BROADCAST, (const char *)&yes, (socklen_t)sizeof(yes));
+    #endif
+  }
+
+  /* Bind local UDP port */
+  {
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = htons((unsigned short)port);
+
+    if (bind(g_udp, (struct sockaddr *)&local, (socklen_t)sizeof(local)) == SOCKET_ERROR) {
+      noticef("bind() failed: %s", net_last_error_str());
+      sock_close(g_udp);
+      g_udp = INVALID_SOCKET;
+      net_cleanup();
+      return -1;
+    }
+  }
+
+  /* Broadcast destination: the explicit address from the
+     frontend, or the default limited broadcast. */
+  {
+    const char *bc = (cfg && cfg->broadcast && cfg->broadcast[0])
+                     ? cfg->broadcast : "255.255.255.255";
+    uint32_t addr_be = 0;
+    if (parse_ipv4(bc, &addr_be) != 0) {
+      noticef("Invalid broadcast IP: %s", bc);
+      sock_close(g_udp);
+      g_udp = INVALID_SOCKET;
+      net_cleanup();
+      return -1;
+    }
+    memset(&g_dest, 0, sizeof(g_dest));
+    g_dest.sin_family = AF_INET;
+    g_dest.sin_port = htons((uint16_t)port);
+    g_dest.sin_addr.s_addr = addr_be;
+  }
+
+  (void)sock_set_nonblock(g_udp); /* also keeps a failed sendto() from
+                                     spinning inside libsocket on X68000 */
+
+  g_tcp_port = (uint16_t)(port + 1);
+
+#if !defined(__human68k__)
+  if (tcp_server_start(g_tcp_port) != 0) {
+    noticef("Warning: could not start TCP file server on port %u", (unsigned)g_tcp_port);
+  }
+#endif
+
+  g_ready = 1;
+  send_hello();
+  return 0;
+}
+
+void omni_core_shutdown(void) {
+  if (g_udp != INVALID_SOCKET) {
+    sock_close(g_udp);
+    g_udp = INVALID_SOCKET;
+  }
+  tcp_server_stop();
+  net_cleanup();
+  g_ready = 0;
+}
+
+void omni_core_poll(void) {
+  if (!g_ready) {
+    return;
+  }
+  /* Presence upkeep: periodic hello, peer expiry. */
+  if (time(NULL) - g_last_hello >= HELLO_INTERVAL_SEC) {
+    send_hello();
+  }
+  peers_expire();
+
+  /* Drain pending UDP packets */
+  for (;;) {
+    char buf[MAX_PKT];
+    struct sockaddr_in from;
+    int from_len = (int)sizeof(from);
+
+    int n = udp_recvfrom_nb(g_udp, buf, (int)sizeof(buf) - 1, &from, &from_len);
+    if (n < 0) {
+      noticef("recvfrom() failed: %s", net_last_error_str());
+      break;
+    }
+    if (n == 0) {
+      break;
+    }
+    buf[n] = '\0';
+
+    /* Presence hello? */
+    {
+      char hnick[MAX_NICK];
+      if (parse_hello_packet(buf, hnick, (int)sizeof(hnick)) == 0) {
+        char nick_local[MAX_NICK * 2];
+        text_wire_to_local(hnick, nick_local, (int)sizeof(nick_local));
+        peer_touch(inet_ntoa(from.sin_addr), nick_local);
+        continue;
+      }
+    }
+
+    /* Chat? */
+    {
+      char from_nick[MAX_NICK];
+      char from_text[MAX_TEXT];
+      if (parse_chat_packet(buf, from_nick, (int)sizeof(from_nick),
+                            from_text, (int)sizeof(from_text)) == 0) {
+        char nick_local[MAX_NICK * 2];
+        char text_local[MAX_TEXT * 2];
+        text_wire_to_local(from_nick, nick_local, (int)sizeof(nick_local));
+        text_wire_to_local(from_text, text_local, (int)sizeof(text_local));
+        peer_touch(inet_ntoa(from.sin_addr), nick_local);
+        if (g_cb.on_chat) {
+          g_cb.on_chat(g_cb.ud, inet_ntoa(from.sin_addr), nick_local, text_local);
+        }
+        continue;
+      }
+    }
+
+    /* File offer? */
+    {
+      char onick[MAX_NICK];
+      char oname[MAX_TEXT];
+      uint32_t oid = 0;
+      uint16_t otcp = 0;
+      uint64_t osz = 0;
+      if (parse_offer_msg(buf, onick, (int)sizeof(onick), &oid, &otcp, oname, (int)sizeof(oname), &osz) == 0) {
+        char onick_local[MAX_NICK * 2];
+        char oname_local[MAX_TEXT * 2];
+        text_wire_to_local(onick, onick_local, (int)sizeof(onick_local));
+        text_wire_to_local(oname, oname_local, (int)sizeof(oname_local));
+        peer_touch(inet_ntoa(from.sin_addr), onick_local);
+        offer_add_remote(onick_local, from.sin_addr, oid, otcp, oname_local, osz);
+        if (g_cb.on_offer) {
+          offer_t *o = offer_find_remote(from.sin_addr, oid);
+          if (o) {
+            omni_offer_info v;
+            memset(&v, 0, sizeof(v));
+            v.id = o->id;
+            v.tcp_port = o->tcp_port;
+            copy_bounded(v.host_ip, (int)sizeof(v.host_ip), inet_ntoa(o->host));
+            copy_bounded(v.nick, (int)sizeof(v.nick), o->nick);
+            copy_bounded(v.name, (int)sizeof(v.name), o->name);
+            v.size = o->size;
+            g_cb.on_offer(g_cb.ud, &v);
+          }
+        }
+        continue;
+      }
+    }
+
+    /* Unknown packet: hand the raw text to on_chat with no nick,
+       matching the console's historical behaviour. */
+    if (g_cb.on_chat) {
+      g_cb.on_chat(g_cb.ud, inet_ntoa(from.sin_addr), NULL, buf);
+    }
+  }
+
+  /* Serve one TCP file request if present (non-X68000). */
+  tcp_server_poll_and_serve();
+}
+
+int omni_core_send_chat(const char *text) {
+  char pkt[MAX_PKT];
+  char line_wire[MAX_TEXT];
+  int rc;
+  if (!g_ready || !text) {
+    return -1;
+  }
+  text_local_to_wire(text, line_wire, (int)sizeof(line_wire));
+  format_chat_packet(pkt, (int)sizeof(pkt), g_nick_wire, line_wire);
+  rc = send_broadcast_pkt(g_udp, pkt);
+  return rc;
+}
+
+int omni_core_send_offer(const char *path) {
+  uint32_t id;
+  if (!g_ready || !path || !path[0]) {
+    return -1;
+  }
+  id = gen_xfer_id();
+
+#if defined(__human68k__)
+  /* X68000: start the TCP listener on an ephemeral port first,
+     broadcast the offer second, then wait (bounded) for the one
+     receiver. The listener does not exist outside this call. */
+  if (tcp_server_start(0) != 0) {
+    noticef("[error] could not start the file server");
+    return -1;
+  }
+  {
+    struct sockaddr_in bound;
+    socklen_t bl = (socklen_t)sizeof(bound);
+    uint16_t port = 0;
+    int rc;
+    offer_t *o;
+    if (getsockname(g_tcp_listen, (struct sockaddr *)&bound, &bl) == 0) {
+      port = ntohs(bound.sin_port);
+    }
+    if (offer_add_local(g_nick_wire, path, id, port) != 0) {
+      noticef("[error] cannot open file: %s", path);
+      tcp_server_stop();
+      return -1;
+    }
+    o = offer_find_local(id);
+    (void)udp_send_offer(g_udp, g_nick_wire, id, port, o->name, o->size);
+    noticef("[info] offering %s (%llu bytes), id=%u - waiting for one receiver (60 s)...",
+            o->name, (unsigned long long)o->size, (unsigned)id);
+    rc = x68k_wait_and_serve_once(60000);
+    tcp_server_stop();
+    return (rc == 0) ? (int)id : -1;
+  }
+#else
+  /* The standing TCP server was started at program startup. If it
+     is not running, do not send an offer nobody can download. */
+  if (g_tcp_listen == INVALID_SOCKET) {
+    noticef("[error] file server is not running; offer not sent");
+    return -1;
+  }
+  if (offer_add_local(g_nick_wire, path, id, g_tcp_port) != 0) {
+    noticef("[error] cannot open file: %s", path);
+    return -1;
+  }
+  {
+    offer_t *o = offer_find_local(id);
+    (void)udp_send_offer(g_udp, g_nick_wire, id, g_tcp_port, o->name, o->size);
+    noticef("[info] offered file id=%u name=%s size=%llu bytes (tcp %u)",
+            (unsigned)id, o->name, (unsigned long long)o->size, (unsigned)g_tcp_port);
+  }
+  return (int)id;
+#endif
+}
+
+int omni_core_get(uint32_t id) {
+  int i;
+  if (!g_ready) {
+    return -1;
+  }
+  for (i = 0; i < MAX_OFFERS; i++) {
+    if (g_offers[i].used && !g_offers[i].is_local && g_offers[i].id == id) {
+      return download_file(&g_offers[i]);
+    }
+  }
+  noticef("[error] unknown offer id=%u", (unsigned)id);
+  return -1;
+}
+
+int omni_core_peer_count(void) {
+  int n = 0;
+  int i;
+  for (i = 0; i < MAX_PEERS; i++) {
+    if (g_peers[i].ip[0]) n++;
+  }
+  return n;
+}
+
+const omni_peer_info *omni_core_peer_at(int idx) {
+  int i;
+  if (idx < 0) {
+    return NULL;
+  }
+  for (i = 0; i < MAX_PEERS; i++) {
+    if (g_peers[i].ip[0]) {
+      if (idx == 0) {
+        return &g_peers[i];
+      }
+      idx--;
+    }
+  }
+  return NULL;
+}
+
+int omni_core_offer_count(void) {
+  int n = 0;
+  int i;
+  for (i = 0; i < MAX_OFFERS; i++) {
+    if (g_offers[i].used && !g_offers[i].is_local) n++;
+  }
+  return n;
+}
+
+const omni_offer_info *omni_core_offer_at(int idx) {
+  int i;
+  int n = 0;
+  if (idx < 0) {
+    return NULL;
+  }
+  for (i = 0; i < MAX_OFFERS; i++) {
+    if (g_offers[i].used && !g_offers[i].is_local) {
+      if (n == idx) {
+        omni_offer_info *v = &g_offer_view[i];
+        memset(v, 0, sizeof(*v));
+        v->id = g_offers[i].id;
+        v->tcp_port = g_offers[i].tcp_port;
+        copy_bounded(v->host_ip, (int)sizeof(v->host_ip), inet_ntoa(g_offers[i].host));
+        copy_bounded(v->nick, (int)sizeof(v->nick), g_offers[i].nick);
+        copy_bounded(v->name, (int)sizeof(v->name), g_offers[i].name);
+        v->size = g_offers[i].size;
+        return v;
+      }
+      n++;
+    }
+  }
+  return NULL;
+}
+
+const char *omni_core_my_nick(void) {
+  return g_nick_local;
+}
+
