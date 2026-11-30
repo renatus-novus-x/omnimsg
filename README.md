@@ -7,6 +7,8 @@ Omni Messenger
 
 Omni Messenger (omnimsg): a minimal, serverless, cross-platform LAN messenger.
 
+![omnimsg demo: Windows and SX-Window exchanging messages and a file](docs/demo-windows-sx.gif)
+
 Features:
   - text chat (UDP broadcast within the same subnet)
   - file transfer (offered over UDP, downloaded over TCP, pull model)
