@@ -8,7 +8,8 @@ below (merged from the ChatGPT-developed file-transfer tree on
 
 - Transport: UDP broadcast on the same LAN subnet.
 - Default UDP port: 24250.
-- Default broadcast address: 255.255.255.255.
+- Default broadcast address: 255.255.255.255 (see
+  "Broadcast addressing" below for the planned change).
 
 Packet format (text, one packet per message):
 
@@ -43,6 +44,64 @@ OM0|<nick>
   transfer do not depend on it.
 - Older builds without OM0 print it as an unknown packet; this is
   cosmetic and does not affect chat or file transfer.
+
+## Broadcast addressing
+
+- OM0, OM1 and OM2O are sent to every address in the
+  broadcast destination list (at most 8). A failed send to
+  one destination does not stop the others. Receiving is
+  unaffected by the list.
+- Default (no `--broadcast` option): the list is built
+  automatically from the subnet-directed broadcast address
+  of each local interface (host part all ones, e.g.
+  192.168.11.255 on 192.168.11.0/24). Interfaces that are
+  down, loopback or have no broadcast address are skipped.
+- If no directed broadcast address can be determined, the
+  list falls back to the single limited broadcast address
+  255.255.255.255.
+- `--broadcast <ip[,ip...]>` replaces the list with the
+  given addresses; duplicates are removed and an invalid
+  entry is a configuration error. This also covers
+  multi-homed hosts.
+- Rationale: some stacks do not treat 255.255.255.255 as a
+  broadcast address at all. The X68000 TCPPACK stack
+  (INETD.X) routes it like an ordinary off-subnet unicast
+  and silently drops it when no default router is configured
+  (measured 2026-11-29; see docs/development.md). The
+  directed address is the only broadcast form its
+  documentation defines, and it is delivered normally. On a
+  single subnet both forms reach exactly the same hosts;
+  neither crosses a router.
+- Platform notes:
+  - Windows: GetAdaptersAddresses(); the directed address
+    is computed from each up, non-loopback IPv4 unicast
+    address and its on-link prefix length.
+  - macOS/Linux: getifaddrs(); the broadcast address
+    reported by the OS for each up, non-loopback interface
+    is used.
+  - X68000: libsocket cannot report the netmask, and under
+    INETD.X the usual connect()+getsockname() probe learns
+    nothing (INETD records local endpoints only for bound
+    sockets; the probe was measured to return 0.0.0.0 for
+    every target). The client therefore asks the stack
+    itself through TCPPACK's driver interface (TI
+    get_iface_list, the same call TCPPACK's own tools use),
+    which returns each interface's own broadcast address.
+    If that is unavailable it falls back to the probe with
+    a /24 assumption, and then to 255.255.255.255.
+
+Crossing subnets (future work):
+
+- Adding another subnet's directed broadcast address to
+  `--broadcast` only delivers if the router forwards
+  directed broadcasts, which most routers disable by
+  default, and presence would still be one-way unless both
+  sides do it.
+- The planned route for cross-subnet reach is direct peer
+  addresses: OM0/OM1/OM2O sent by unicast to configured
+  peer IPs. Ordinary routing carries them, and file
+  transfer is already unicast TCP. Not yet specified in
+  detail.
 
 ## Text encoding
 
