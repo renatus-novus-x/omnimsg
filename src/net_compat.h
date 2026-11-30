@@ -676,9 +676,9 @@ static inline int net_broadcast_addrs(uint32_t *out, int max) {
        broadcast with a /24 assumption. Note the fallback
        cannot work under INETD.X, whose getsockname() only
        reports addresses for bound sockets -- hence the TI
-       route first. (The core's nickname-suffix probe in
-       omni_core.c uses getsockname() too and shares
-       this limitation.) */
+       route first. (The core's display-address probes avoid
+       getsockname() entirely for the same reason; see
+       own_primary_addr() in omni_core.c.) */
     int tn = omni_ti_broadcast_addrs(out, max);
     if (tn > 0) {
       return tn;

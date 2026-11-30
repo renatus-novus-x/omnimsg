@@ -544,6 +544,33 @@ static void peers_expire(void) {
   }
 }
 
+/* The one source of "our own primary address" for display
+   purposes - the member-list self entry, the send echo, and
+   the X68000 default nick's "(ip)" suffix all read it here so
+   they can never disagree: the local address toward the first
+   broadcast destination, falling back to the first local
+   interface address, and 0 when neither can be determined.
+
+   On X68000 both underlying probes (net_compat.h) read the
+   TCPPACK driver's interface list through the TI call. A
+   getsockname() probe must NOT be used there: under INETD.X
+   it reports 0.0.0.0 for any socket that was never bound (the
+   local address a desktop stack assigns on connect() is never
+   assigned), which is how the nick suffix originally lost
+   its address under INETD while hfsnet - whose getsockname()
+   does fill it in - worked. Measured on pix68k + INETD.X
+   1.20, 2026-11-30 (see docs/development.md). */
+static uint32_t own_primary_addr(void) {
+  uint32_t addr = 0;
+  if (g_ndests > 0) {
+    addr = sock_local_ip_toward(inet_ntoa(g_dests[0].sin_addr));
+  }
+  if (addr == 0) {
+    addr = sock_first_local_ip();
+  }
+  return addr;
+}
+
 /* Register this node's own entry for the member list.
 
    IP Messenger shows the local user in Members: its receive
@@ -558,27 +585,20 @@ static void peers_expire(void) {
    packets stay filtered exactly as before, so the entry can
    never be duplicated or refreshed by the packet path.
 
-   The address shown is the local address toward the first
-   broadcast destination, falling back to the first local
-   interface address - the same address the send echo reports -
-   or 0.0.0.0 when no local interface address can be determined
-   at all; frontends render that case as a bare "(self)"
-   without an address.
+   The address shown is own_primary_addr() - the same
+   address the send echo reports - or 0.0.0.0 when no local
+   interface address can be determined at all; frontends
+   render that case as a bare "(self)" without an address.
 
    Does not fire on_peers_changed: this runs inside
    omni_core_init(), before the frontend's UI exists (the
    FLTK window is created after init), and every frontend
    renders the member list once after init returns. */
 static void self_register(void) {
-  uint32_t addr = 0;
+  uint32_t addr;
   struct in_addr a;
-  if (g_ndests > 0) {
-    addr = sock_local_ip_toward(inet_ntoa(g_dests[0].sin_addr));
-  }
-  if (addr == 0) {
-    addr = sock_first_local_ip();
-  }
   memset(&g_self_peer, 0, sizeof(g_self_peer));
+  addr = own_primary_addr();
   a.s_addr = addr;
   copy_bounded(g_self_peer.ip, (int)sizeof(g_self_peer.ip),
                inet_ntoa(a));
@@ -2035,29 +2055,24 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
 #if defined(__human68k__)
   if (nick_is_default) {
     /* Append "(local IP)" to the OS-name default, e.g.
-       "Human68k(192.168.11.20)": probe the local address with a
-       throwaway UDP connect() toward the broadcast destination
-       and read it back with getsockname(). If the address
-       cannot be determined, the plain OS name is kept. */
-    sock_t probe = socket(AF_INET, SOCK_DGRAM, 0);
-    if (probe != INVALID_SOCKET) {
-      struct sockaddr_in pa;
-      socklen_t pl = (socklen_t)sizeof(pa);
-      memset(&pa, 0, sizeof(pa));
-      if (g_ndests > 0 &&
-          connect(probe, (struct sockaddr *)&g_dests[0],
-                  (socklen_t)sizeof(g_dests[0])) == 0 &&
-          getsockname(probe, (struct sockaddr *)&pa, &pl) == 0 &&
-          pa.sin_addr.s_addr != 0) {
-        char full[MAX_NICK * 2 + 24];
-        snprintf(full, sizeof(full), "%s(%s)", g_nick_local,
-                 inet_ntoa(pa.sin_addr));
-        if (strlen(full) < MAX_NICK) {
-          snprintf(g_nick_wire, sizeof(g_nick_wire), "%s", full);
-          snprintf(g_nick_local, sizeof(g_nick_local), "%s", full);
-        }
+       "Human68k(192.168.11.20)", from own_primary_addr() -
+       the shared display-address source (TI interface list
+       on this platform). A getsockname() probe must not be
+       used here: under INETD.X it reports 0.0.0.0 for an
+       unbound socket, which silently dropped this suffix
+       there while hfsnet worked. If the address cannot be
+       determined, the plain OS name is kept. */
+    uint32_t addr = own_primary_addr();
+    if (addr != 0) {
+      char full[MAX_NICK * 2 + 24];
+      const unsigned char *b = (const unsigned char *)&addr;
+      snprintf(full, sizeof(full), "%s(%u.%u.%u.%u)", g_nick_local,
+               (unsigned)b[0], (unsigned)b[1], (unsigned)b[2],
+               (unsigned)b[3]);
+      if (strlen(full) < MAX_NICK) {
+        snprintf(g_nick_wire, sizeof(g_nick_wire), "%s", full);
+        snprintf(g_nick_local, sizeof(g_nick_local), "%s", full);
       }
-      sock_close(probe);
     }
   }
 #endif
@@ -2269,11 +2284,7 @@ int omni_core_send_chat(const char *text) {
        it cannot be determined). */
     char ip_str[16];
     struct in_addr a;
-    uint32_t addr = 0;
-    if (g_ndests > 0) {
-      addr = sock_local_ip_toward(inet_ntoa(g_dests[0].sin_addr));
-    }
-    a.s_addr = addr;
+    a.s_addr = own_primary_addr();
     if (a.s_addr == 0) {
       a.s_addr = htonl(0x7f000001u); /* 127.0.0.1 */
     }
