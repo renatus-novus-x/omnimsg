@@ -165,8 +165,8 @@ jobs:
 
       - name: Verify universal binaries
         run: |
-          lipo -verify_arch x86_64 arm64 build/omnimsg
-          lipo -verify_arch x86_64 arm64 build/omnimsg-gui
+          lipo build/omnimsg -verify_arch x86_64 arm64
+          lipo build/omnimsg-gui -verify_arch x86_64 arm64
           ./build/omnimsg --help </dev/null
 
       - name: Package
