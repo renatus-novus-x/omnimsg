@@ -1,8 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
-project(omnimsg C)
+project(omnimsg C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # UI-independent core, shared by every frontend.
 add_library(omni_core STATIC
@@ -36,4 +38,27 @@ if (MSVC)
 else()
   target_compile_options(omnimsg PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(omni_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# FLTK GUI frontend (Windows / macOS / Ubuntu / NetBSD).
+# Built only when FLTK is available; the console always builds.
+option(OMNI_GUI "Build the FLTK GUI frontend" ON)
+if (OMNI_GUI)
+  find_package(FLTK QUIET)
+  if (FLTK_FOUND)
+    add_executable(omnimsg-gui WIN32
+      src/gui_fltk.cpp
+    )
+    target_link_libraries(omnimsg-gui omni_core ${FLTK_LIBRARIES})
+    target_include_directories(omnimsg-gui PRIVATE ${FLTK_INCLUDE_DIR})
+    if (WIN32)
+      target_link_libraries(omnimsg-gui ws2_32 iphlpapi comctl32)
+    endif()
+    if (APPLE)
+      target_link_libraries(omnimsg-gui iconv)
+    endif()
+    message(STATUS "FLTK found: building omnimsg-gui")
+  else()
+    message(STATUS "FLTK not found: skipping omnimsg-gui (console only)")
+  endif()
 endif()
