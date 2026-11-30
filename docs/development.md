@@ -2464,3 +2464,43 @@ agent-route startgui instance never showed a usable
 window; the LaunchServices bundle route was used for
 the test instance. All test processes stopped
 afterwards. No commit/push.
+
+## 2026-11-30 late evening: Win <-> Mac demo video (Windows-side only)
+
+The user chose the Windows-side-only composition:
+both GUIs ran in demo mode (`--demo --broadcast
+192.168.11.255`) and only the PC's left screen was
+recorded; the Windows log shows both sides. The Mac
+(192.168.11.8) is the initiator, the PC the responder,
+so the on-camera transfer is Mac -> Windows.
+
+Discovery asymmetry found on the way: when the PC
+starts first, the Mac learns the PC only from the
+PC's periodic OM0 (45 s cadence) - the PC's unicast
+fast-response OM0 was never learned from (four takes;
+the Mac's first script line always arrived at the
+PC's next periodic OM0 plus the 2 s greet delay), so
+the responder's 20 s demo wait expired before the
+first line. Starting the Mac first, or phasing its
+start to the PC's OM0 cycle, completes the run;
+peers are also learned from OM1, so the responder
+picks the peer up from the first chat line itself.
+
+Final take: the full 7-line script in order in the
+Windows log, the offer (demo-hello.txt, 165 B)
+downloaded by the responder, "[demo] demo complete";
+the received file's SHA-256 matches the Mac's
+original (eea588b3...). Deliverable:
+omnimsg-demo-win-mac-2026-11-30.mp4 (21 s, cropped
+to the GUI window; kept with the user's files, not
+in the repo). The first two completed takes lost
+the line-by-line progression in the gdigrab capture
+of the launch burst; the delivered take starts the
+Windows GUI first so the exchange plays on the
+already-open window.
+
+Rig changes: the Mac mac-drive.sh gained a
+startguidemo action (backup
+mac-drive.sh.bak-demo-20261130). NSAppSleepDisabled
+was tried as a countermeasure and removed again -
+it was not the cause. No commit/push for this entry.
