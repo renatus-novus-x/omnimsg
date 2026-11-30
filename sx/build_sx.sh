@@ -34,6 +34,22 @@ if [ ! -d "$SXDIR" ]; then
   mkdir -p "$(dirname "$SXDIR")"
   git clone --quiet "$SXREPO" "$SXDIR"
   git -C "$SXDIR" checkout --quiet "$SXREF"
+
+  # The pinned kit's generator refers to its author's workspace. The
+  # same inventory is included next to the script in the checkout.
+  python3 - "$SXDIR/samples/gen_archive.py" <<'PY'
+from pathlib import Path
+import sys
+
+generator = Path(sys.argv[1])
+source = generator.read_text(encoding="utf-8")
+old_path = "open('/home/hatch/workspace/x68k/sxwindow/b/samples/inventory.json')"
+if old_path in source:
+    generator.write_text(
+        source.replace(old_path, "open(os.path.join(HERE, 'inventory.json'))"),
+        encoding="utf-8",
+    )
+PY
 fi
 if [ ! -f "$SXDIR/libsxglue.a" ]; then
   (cd "$SXDIR" && bash samples/build_glue.sh)
