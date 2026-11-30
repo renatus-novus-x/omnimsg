@@ -13,7 +13,7 @@
 TARGET = omnimsg
 CC = m68k-xelf-gcc
 
-CFLAGS = -O2 -std=c99 -Wall -Wextra
+CFLAGS = -O2 -std=c99 -Wall -Wextra -DOMNI_NICK_OS='"Human68k"'
 SRCS = src/omnimsg.c src/omni_core.c
 HDRS = src/net_compat.h src/net_serialize.h src/sjis.h src/omni_core.h
 LIBS = -lsocket

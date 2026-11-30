@@ -63,7 +63,10 @@ typedef struct {
 } omni_callbacks;
 
 typedef struct {
-  const char *nick;      /* local encoding; NULL = default ("anon") */
+  const char *nick;      /* local encoding; NULL = default:
+                            host name on desktop systems,
+                            "Human68k(<IP>)" / "SX-Window(<IP>)"
+                            on X68000, "anon" as a fallback */
   int port;              /* UDP port; 0 = default 24250 */
   const char *broadcast; /* dotted IPv4; NULL = 255.255.255.255 */
 } omni_config;

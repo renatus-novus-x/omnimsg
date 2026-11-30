@@ -68,7 +68,7 @@ static void usage(const char *prog) {
     "Omni Messenger (omnimsg) - serverless LAN chat + file transfer\n\n"
     "Usage: %s [options]\n\n"
     "Options:\n"
-    "  --nick <name>        nickname (default: anon)\n"
+    "  --nick <name>        nickname (default: host name)\n"
     "  --port <port>        UDP port (default: 24250)\n"
     "  --broadcast <ip>     broadcast IP (default: 255.255.255.255)\n"
     "  --send <text>        send one chat message and exit\n"
@@ -496,7 +496,7 @@ int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   setvbuf(stderr, NULL, _IONBF, 0);
 
-  const char *nick = NULL; /* NULL: the core default */
+  const char *nick = NULL; /* NULL: core defaults to the host name */
   int port = 24250;
   const char *bcast_ip = "255.255.255.255";
   const char *send_once = NULL;

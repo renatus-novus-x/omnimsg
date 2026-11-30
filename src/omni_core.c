@@ -981,8 +981,60 @@ static int x68k_wait_and_serve_once(int timeout_ms) {
 
 /* ---------------- public API ---------------- */
 
+/* Default nickname when the frontend does not supply one: the
+   machine's host name (first label only), so a peer is identified
+   by its machine rather than by a user account name. Falls back
+   to "anon" when no host name is available (always, on X68000). */
+static const char *default_nick(void) {
+#if !defined(__human68k__)
+  static char host[128];
+#endif
+#if defined(__human68k__)
+  /* The build supplies the OS name (OMNI_NICK_OS: "Human68k"
+     for the console build, "SX-Window" for the SX build); the
+     local IP is appended in omni_core_init() so several X68000
+     machines on one LAN stay distinguishable. */
+  #if defined(OMNI_NICK_OS)
+    return OMNI_NICK_OS;
+  #else
+    return "anon";
+  #endif
+#elif defined(_WIN32)
+  {
+    DWORD n = (DWORD)sizeof(host);
+    if (!GetComputerNameA(host, &n) || !host[0]) {
+      return "anon";
+    }
+  }
+#else
+  if (gethostname(host, (int)sizeof(host)) != 0 || !host[0]) {
+    return "anon";
+  }
+  host[sizeof(host) - 1] = '\0';
+#endif
+#if !defined(__human68k__)
+  {
+    char *dot = strchr(host, '.');
+    if (dot) {
+      *dot = '\0';
+    }
+    if (!host[0]) {
+      return "anon";
+    }
+    /* Keep the default short enough for the wire limit. */
+    text_truncate_local(host, 24);
+  }
+  return host;
+#endif
+}
+
 int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
-  const char *nick = (cfg && cfg->nick && cfg->nick[0]) ? cfg->nick : "anon";
+  const char *nick = (cfg && cfg->nick) ? cfg->nick : NULL;
+  int nick_is_default = 0;
+  if (!nick) {
+    nick = default_nick();
+    nick_is_default = 1;
+  }
   int port = (cfg && cfg->port) ? cfg->port : DEFAULT_PORT;
 
   memset(&g_cb, 0, sizeof(g_cb));
@@ -1008,6 +1060,12 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   {
     char nick_conv[MAX_NICK * 2];
     text_local_to_wire(nick, nick_conv, (int)sizeof(nick_conv));
+    if ((nick_conv[0] == '\0' || strlen(nick_conv) >= MAX_NICK ||
+         sjis_check_text(nick_conv, 1) != 0) && nick_is_default) {
+      /* A default (host name) must never make init fail. */
+      nick = "anon";
+      text_local_to_wire(nick, nick_conv, (int)sizeof(nick_conv));
+    }
     if (nick_conv[0] == '\0' || strlen(nick_conv) >= MAX_NICK ||
         sjis_check_text(nick_conv, 1) != 0) {
       return -2;
@@ -1095,6 +1153,35 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
 #if !defined(__human68k__)
   if (tcp_server_start(g_tcp_port) != 0) {
     noticef("Warning: could not start TCP file server on port %u", (unsigned)g_tcp_port);
+  }
+#endif
+
+#if defined(__human68k__)
+  if (nick_is_default) {
+    /* Append "(local IP)" to the OS-name default, e.g.
+       "Human68k(192.168.11.20)": probe the local address with a
+       throwaway UDP connect() toward the broadcast destination
+       and read it back with getsockname(). If the address
+       cannot be determined, the plain OS name is kept. */
+    sock_t probe = socket(AF_INET, SOCK_DGRAM, 0);
+    if (probe != INVALID_SOCKET) {
+      struct sockaddr_in pa;
+      socklen_t pl = (socklen_t)sizeof(pa);
+      memset(&pa, 0, sizeof(pa));
+      if (connect(probe, (struct sockaddr *)&g_dest,
+                  (socklen_t)sizeof(g_dest)) == 0 &&
+          getsockname(probe, (struct sockaddr *)&pa, &pl) == 0 &&
+          pa.sin_addr.s_addr != 0) {
+        char full[MAX_NICK * 2 + 24];
+        snprintf(full, sizeof(full), "%s(%s)", g_nick_local,
+                 inet_ntoa(pa.sin_addr));
+        if (strlen(full) < MAX_NICK) {
+          snprintf(g_nick_wire, sizeof(g_nick_wire), "%s", full);
+          snprintf(g_nick_local, sizeof(g_nick_local), "%s", full);
+        }
+      }
+      sock_close(probe);
+    }
   }
 #endif
 
