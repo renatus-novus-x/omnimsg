@@ -54,6 +54,10 @@
 
 #define HELLO_INTERVAL_SEC 45
 #define PEER_EXPIRE_SEC 135
+#define HELLO_STARTUP_RESEND_MS 5000
+#define HELLO_REPLY_SLOTS 8
+#define HELLO_REPLY_JITTER_MIN_MS 50
+#define HELLO_REPLY_JITTER_SPAN_MS 251 /* 50..300 ms */
 
 typedef struct {
   int used;
@@ -89,6 +93,60 @@ static uint16_t g_tcp_port = 0;
 static omni_peer_info g_peers[MAX_PEERS];
 static omni_offer_info g_offer_view[MAX_OFFERS];
 static time_t g_last_hello = 0;
+
+/* Presence fast response (see docs/protocol.md): unicast OM0
+   replies owed to peers we have just learned from their OM0.
+   Each slot is one peer address plus the millisecond time at
+   which the reply may be sent (a small jitter spreads replies
+   when many peers appear at once). */
+typedef struct {
+  int used;
+  struct sockaddr_in addr;
+  uint32_t due_ms;
+} hello_reply_t;
+static hello_reply_t g_hello_replies[HELLO_REPLY_SLOTS];
+static uint32_t g_rng_state = 0;
+/* One-shot startup re-send of the hello, HELLO_STARTUP_RESEND_MS
+   after init (0 = not pending). */
+static uint32_t g_startup_resend_due_ms = 0;
+
+/* Monotonic milliseconds for sub-second scheduling. Unsigned
+   32-bit; all due-time comparisons use signed differences, so
+   wraparound is harmless. */
+static uint32_t now_ms(void) {
+#if defined(_WIN32)
+  return (uint32_t)GetTickCount();
+#elif defined(__human68k__)
+  /* IOCS _ONTIME (D0=0x7F) returns centiseconds in D0. */
+  uint32_t cs;
+  __asm__ volatile(
+    "moveq  #0x7F,%%d0 \n\t"
+    "trap   #15        \n\t"
+    "move.l %%d0,%0    \n\t"
+    : "=d"(cs)
+    :
+    : "d0", "d1", "a0", "cc", "memory");
+  return cs * 10u;
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return (uint32_t)time(NULL) * 1000u;
+  }
+  return (uint32_t)((uint64_t)ts.tv_sec * 1000u +
+                    (uint64_t)ts.tv_nsec / 1000000u);
+#endif
+}
+
+static int time_due(uint32_t due_ms, uint32_t now) {
+  return (int32_t)(due_ms - now) <= 0;
+}
+
+/* Small LCG for the reply jitter; no library dependency and no
+   need for cryptographic quality. Seeded once in init. */
+static uint32_t rng_next(void) {
+  g_rng_state = g_rng_state * 1664525u + 1013904223u;
+  return g_rng_state >> 16;
+}
 
 /* ---------------- notice helper ---------------- */
 
@@ -342,10 +400,15 @@ static int parse_chat_packet(const char *pkt,
 
 /* ---------------- presence (OM0) ----------------
    Packet: OM0|<nick>   (nick is Shift_JIS)
-   Broadcast at startup and then every HELLO_INTERVAL_SEC.
-   Peers are also learned from any OM1/OM2O packet, so a peer
-   that only chats still appears. Peers expire after
-   PEER_EXPIRE_SEC without any packet.
+   Broadcast at startup, once more 5 s later, and then every
+   HELLO_INTERVAL_SEC. When an OM0 teaches us a peer we did not
+   know, we answer that peer with one unicast OM0 after a small
+   jitter, so a newcomer collects the whole member list within
+   about a second instead of waiting for everyone's next
+   periodic hello (the IP Messenger BR_ENTRY/ANSENTRY pattern).
+   Peers are also learned from any OM1/OM2O packet (without a
+   reply), so a peer that only chats still appears. Peers
+   expire after PEER_EXPIRE_SEC without any packet.
 */
 
 static int parse_hello_packet(const char *pkt,
@@ -431,6 +494,62 @@ static void send_hello(void) {
   snprintf(pkt, sizeof(pkt), "OM0|%s", g_nick_wire);
   (void)sendto_all_dests(g_udp, pkt);
   g_last_hello = time(NULL);
+}
+
+/* Queue a unicast OM0 reply to a peer we have just learned.
+   Called only from the OM0 receive path and only when the peer
+   was newly created, so each learning event produces at most
+   one reply: when the reply itself teaches the other side a
+   new peer (us), it answers exactly once, and after that both
+   sides already know each other and no further reply is owed.
+   The chain therefore always terminates. Duplicates for an
+   address already queued are merged; a full table drops the
+   reply silently (the peer still gets our periodic hello). */
+static void schedule_hello_reply(const struct sockaddr_in *addr) {
+  int i;
+  int free_idx = -1;
+  if (!addr) {
+    return;
+  }
+  for (i = 0; i < HELLO_REPLY_SLOTS; i++) {
+    if (!g_hello_replies[i].used) {
+      if (free_idx < 0) free_idx = i;
+      continue;
+    }
+    if (g_hello_replies[i].addr.sin_addr.s_addr == addr->sin_addr.s_addr &&
+        g_hello_replies[i].addr.sin_port == addr->sin_port) {
+      return; /* already queued for this peer */
+    }
+  }
+  if (free_idx < 0) {
+    return; /* table full: drop silently */
+  }
+  g_hello_replies[free_idx].used = 1;
+  g_hello_replies[free_idx].addr = *addr;
+  g_hello_replies[free_idx].due_ms =
+      now_ms() + HELLO_REPLY_JITTER_MIN_MS +
+      (rng_next() % HELLO_REPLY_JITTER_SPAN_MS);
+}
+
+/* Send every hello reply whose jitter delay has elapsed. */
+static void process_hello_replies(void) {
+  uint32_t now = now_ms();
+  int i;
+  if (g_udp == INVALID_SOCKET) {
+    return;
+  }
+  for (i = 0; i < HELLO_REPLY_SLOTS; i++) {
+    char pkt[MAX_PKT];
+    if (!g_hello_replies[i].used ||
+        !time_due(g_hello_replies[i].due_ms, now)) {
+      continue;
+    }
+    snprintf(pkt, sizeof(pkt), "OM0|%s", g_nick_wire);
+    (void)sendto(g_udp, pkt, (int)strlen(pkt), 0,
+                 (const struct sockaddr *)&g_hello_replies[i].addr,
+                 (socklen_t)sizeof(g_hello_replies[i].addr));
+    g_hello_replies[i].used = 0;
+  }
 }
 
 /* ---------------- file offer protocol ----------------
@@ -1162,6 +1281,8 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   }
   memset(g_offers, 0, sizeof(g_offers));
   memset(g_peers, 0, sizeof(g_peers));
+  memset(g_hello_replies, 0, sizeof(g_hello_replies));
+  g_startup_resend_due_ms = 0;
   g_tcp_listen = INVALID_SOCKET;
   g_udp = INVALID_SOCKET;
   g_ready = 0;
@@ -1195,6 +1316,12 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   }
 
   srand((unsigned)time(NULL));
+  g_rng_state = (uint32_t)time(NULL) ^ ((uint32_t)(unsigned)port << 16) ^
+                (uint32_t)(uintptr_t)&g_rng_state;
+  if (g_rng_state == 0) {
+    g_rng_state = 0x9E3779B9u;
+  }
+  (void)rng_next();
 
 #if !defined(_WIN32) && !defined(__human68k__)
   /* A disconnected TCP peer must not kill the process with SIGPIPE;
@@ -1305,10 +1432,17 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
 
   g_ready = 1;
   send_hello();
+  /* One startup re-send, 5 s later, in case the first hello (or
+     some replies to it) were lost; poll-driven, exactly once.
+     send_hello() refreshes g_last_hello, so the regular 45 s
+     cadence simply continues from the re-send. */
+  g_startup_resend_due_ms = now_ms() + HELLO_STARTUP_RESEND_MS;
   return 0;
 }
 
 void omni_core_shutdown(void) {
+  memset(g_hello_replies, 0, sizeof(g_hello_replies));
+  g_startup_resend_due_ms = 0;
   if (g_udp != INVALID_SOCKET) {
     sock_close(g_udp);
     g_udp = INVALID_SOCKET;
@@ -1322,10 +1456,17 @@ void omni_core_poll(void) {
   if (!g_ready) {
     return;
   }
-  /* Presence upkeep: periodic hello, peer expiry. */
+  /* Presence upkeep: startup re-send (once), periodic hello,
+     due hello replies, peer expiry. */
+  if (g_startup_resend_due_ms != 0 &&
+      time_due(g_startup_resend_due_ms, now_ms())) {
+    g_startup_resend_due_ms = 0;
+    send_hello();
+  }
   if (time(NULL) - g_last_hello >= HELLO_INTERVAL_SEC) {
     send_hello();
   }
+  process_hello_replies();
   peers_expire();
 
   /* Drain pending UDP packets */
@@ -1350,7 +1491,13 @@ void omni_core_poll(void) {
       if (parse_hello_packet(buf, hnick, (int)sizeof(hnick)) == 0) {
         char nick_local[MAX_NICK * 2];
         text_wire_to_local(hnick, nick_local, (int)sizeof(nick_local));
-        peer_touch(inet_ntoa(from.sin_addr), nick_local);
+        if (peer_touch(inet_ntoa(from.sin_addr), nick_local)) {
+          /* Newly learned from its OM0: answer with one unicast
+             OM0 (jittered) so the peer learns us at once instead
+             of at our next periodic hello. Learning from OM1 or
+             OM2O never triggers a reply. */
+          schedule_hello_reply(&from);
+        }
         continue;
       }
     }

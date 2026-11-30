@@ -39,6 +39,21 @@ OM0|<nick>
 - Receivers keep a peer table keyed by (sender host, nick). A peer
   is also learned from any OM1 or OM2O packet, so presence works
   even if an OM0 packet is lost.
+- Hello reply: when an OM0 teaches a receiver a peer it did not
+  know yet, the receiver answers that peer with a single unicast
+  OM0 after a random jitter of 50-300 ms (modelled on IP
+  Messenger's BR_ENTRY/ANSENTRY exchange). A newcomer therefore
+  collects the full member list within about a second of its
+  entry broadcast instead of waiting for everyone's next
+  periodic hello. Replies are owed only for peers newly learned
+  from OM0 - never for a peer that was already known, and never
+  for learning from OM1 or OM2O. This terminates: a reply that
+  teaches the other side a new peer (the replier) earns exactly
+  one reply back, after which both sides know each other and no
+  further reply is owed. If many peers appear at once, pending
+  replies are held in a small fixed table (8 slots, duplicates
+  merged) and excess replies are dropped silently; the periodic
+  hello still reaches those peers within 45 seconds.
 - A peer expires 135 seconds after the last packet heard from it.
 - Presence is informational only (member lists); chat and file
   transfer do not depend on it.
