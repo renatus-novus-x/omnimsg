@@ -248,34 +248,33 @@ static int parse_hello_packet(const char *pkt,
   return 0;
 }
 
-/* Record (or refresh) a peer. Peers are keyed by address: a
-   second instance on the same host overwrites the first one's
-   nick here. */
-static void peer_touch(const char *ip, const char *nick_local) {
+/* Returns 1 when a new peer entry was created, 0 when an
+   existing entry was refreshed (or nothing was recorded). */
+static int peer_touch(const char *ip, const char *nick_local) {
   int i;
   int free_idx = -1;
   if (!ip || !nick_local || !nick_local[0]) {
-    return;
+    return 0;
   }
   for (i = 0; i < MAX_PEERS; i++) {
     if (!g_peers[i].ip[0]) {
       if (free_idx < 0) free_idx = i;
       continue;
     }
-    if (strcmp(g_peers[i].ip, ip) == 0) {
-      if (strcmp(g_peers[i].nick, nick_local) != 0) {
-        copy_bounded(g_peers[i].nick, (int)sizeof(g_peers[i].nick), nick_local);
-        text_truncate_local(g_peers[i].nick, (int)sizeof(g_peers[i].nick) - 1);
-        if (g_cb.on_peers_changed) {
-          g_cb.on_peers_changed(g_cb.ud);
-        }
-      }
+    /* Peers are keyed by (ip, nick), not by ip alone: two
+       instances can share one source ip (two processes on one
+       host, or guests behind a relay/NAT that presents a single
+       address), and matching the ip only would let each packet
+       overwrite the other instance's nick, so the members list
+       flapped between them and showed just one entry. */
+    if (strcmp(g_peers[i].ip, ip) == 0 &&
+        strcmp(g_peers[i].nick, nick_local) == 0) {
       g_peers[i].last_seen = (long)time(NULL);
-      return;
+      return 0;
     }
   }
   if (free_idx < 0) {
-    return; /* table full: drop silently, chat still works */
+    return 0; /* table full: drop silently, chat still works */
   }
   memset(&g_peers[free_idx], 0, sizeof(g_peers[free_idx]));
   copy_bounded(g_peers[free_idx].ip, (int)sizeof(g_peers[free_idx].ip), ip);
@@ -285,6 +284,7 @@ static void peer_touch(const char *ip, const char *nick_local) {
   if (g_cb.on_peers_changed) {
     g_cb.on_peers_changed(g_cb.ud);
   }
+  return 1;
 }
 
 static void peers_expire(void) {
