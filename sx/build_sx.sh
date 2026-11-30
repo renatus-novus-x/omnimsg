@@ -4,13 +4,40 @@
 # plus -lsocket for the omnimsg core (the kit samples do not use
 # sockets, so their script does not link it).
 #
+# The elf2x68k-sx environment is fetched at a pinned ref when it is
+# not already present, and its SX glue library (libsxglue.a) is
+# generated from SXLIB.L during the build: elf2x68k-sx's own fetch
+# flow (samples/build_glue.sh) downloads SXLIB.L from the public
+# X68000 LIBRARY archive and verifies its SHA-256 checksum. No
+# SXLIB.L-derived file is stored in either repository.
+#
 # Requirements:
-#   - elf2x68k-sx checkout (default: ~/workspace/x68k/github/elf2x68k-sx)
-#   - m68k-xelf-gcc in PATH
-# Output: ./omnimsg-sx.x (also left in the samples tree)
+#   - m68k-xelf-gcc in PATH (public elf2x68k tarball)
+#   - git and curl (first build only, to fetch the environment)
+#   - python3 with the lhafile module (first build only, for the
+#     SXLIB.L extraction inside elf2x68k-sx)
+# Environment:
+#   SXDIR   elf2x68k-sx checkout to use
+#           (default: ./.sxbuild/elf2x68k-sx, fetched at SXREF)
+#   SXREF   elf2x68k-sx ref to fetch. Must name a commit that
+#           contains the fetch-at-build flow (samples/build_glue.sh);
+#           bump this when that flow changes.
+#   SXREPO  elf2x68k-sx repository URL
+# Output: ./omnimsg-sx.x
 set -e
-SXDIR=${SXDIR:-$HOME/workspace/x68k/github/elf2x68k-sx}
 cd "$(dirname "$0")/.."
+OMNIROOT=$PWD
+SXREF=${SXREF:-00e597e847e028e54c072ddafeb10c59629f791e}
+SXREPO=${SXREPO:-https://github.com/renatus-novus-x/elf2x68k-sx.git}
+SXDIR=${SXDIR:-$OMNIROOT/.sxbuild/elf2x68k-sx}
+if [ ! -d "$SXDIR" ]; then
+  mkdir -p "$(dirname "$SXDIR")"
+  git clone --quiet "$SXREPO" "$SXDIR"
+  git -C "$SXDIR" checkout --quiet "$SXREF"
+fi
+if [ ! -f "$SXDIR/libsxglue.a" ]; then
+  (cd "$SXDIR" && bash samples/build_glue.sh)
+fi
 DST=$SXDIR/samples/omnimsg/src
 mkdir -p "$DST"
 cp src/gui_sx.c src/omni_core.c src/omni_demo.c "$DST/"
@@ -33,7 +60,9 @@ $CC $CFLAGS -c -o $WORK/sxglue.o sxglue.s
 $CC $CFLAGS -c -o $WORK/sxabort.o sxabort.c
 $CC $CFLAGS -c -o $WORK/sxcompat.o samples/compat/sxcompat.c
 OUT=samples/omnimsg/omnimsg.x
-SOCKLIB=$HOME/workspace/x68k/m68k-xelf/m68k-xelf/lib
+# libsocket ships with the elf2x68k toolchain; ask the compiler
+# where it lives instead of assuming a directory layout.
+SOCKLIB=${SOCKLIB:-$(dirname "$($CC -print-file-name=libsocket.a)")}
 tdbmod() {
 python3 -c "
 import struct
@@ -48,5 +77,5 @@ for PAD in 0 4 2 6 1 3 5 7; do
   if [ "$(tdbmod)" = "0" ]; then echo "pad=$PAD tdb%8=0"; break; fi
 done
 ls -l $OUT
-cp $OUT ~/workspace/x68k/github/omnimsg/omnimsg-sx.x
-ls -l ~/workspace/x68k/github/omnimsg/omnimsg-sx.x
+cp $OUT "$OMNIROOT/omnimsg-sx.x"
+ls -l "$OMNIROOT/omnimsg-sx.x"

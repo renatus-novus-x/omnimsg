@@ -55,3 +55,6 @@ xcuserdata
 #emacs
 *~
 XTAGS
+
+# SX build work area (elf2x68k-sx checkout fetched by sx/build_sx.sh)
+.sxbuild/
