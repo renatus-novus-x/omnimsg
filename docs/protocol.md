@@ -24,6 +24,18 @@ OM1|<nick>|<text>
 - Receivers must ignore packets that do not start with `OM1|` or have
   no second separator, and must not assume the packet is NUL
   terminated on the wire (length is the UDP datagram length).
+- Self-reception: a node ignores any OM0/OM1/OM2O packet that
+  originates from itself - source address is one of its own
+  interface addresses AND the nick is its own. A multi-homed
+  machine otherwise hears its own broadcasts on its other
+  interfaces and would list itself as a member and print its
+  own lines twice. Sent lines are instead echoed locally by
+  the sender (exactly once), so the network copy is never
+  displayed. Two instances running on the same machine with
+  the same nickname are indistinguishable from self under
+  this rule and do not see each other; give simultaneous
+  instances distinct nicknames (`--nick`) and they behave as
+  ordinary peers.
 
 ## Presence (UDP)
 

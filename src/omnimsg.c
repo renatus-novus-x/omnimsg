@@ -473,13 +473,17 @@ static void handle_user_line(const char *line) {
     return;
   }
 
-  /* Normal chat message (local encoding; the core converts). */
+  /* Normal chat message (local encoding; the core converts).
+     On success the core's send echo prints the line back
+     through cb_chat (print_incoming redraws the prompt), so a
+     prompt is only printed here when the send failed. */
   if (line[0] == '\0') {
     printf("> ");
     return;
   }
-  (void)omni_core_send_chat(line);
-  printf("> ");
+  if (omni_core_send_chat(line) != 0) {
+    printf("> ");
+  }
 }
 
 int main(int argc, char **argv) {

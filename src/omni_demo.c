@@ -72,18 +72,20 @@ static void demo_fail(omni_demo *d, const char *what) {
   d->state = DEMO_DONE;
 }
 
-/* Send one script line. Returns 0 on success. The driver
-   echoes the line to the frontend itself (below, in
-   demo_say): the state machine ignores the echo because
-   every reaction is gated on the sender address being the
-   demo peer's, and the echo carries our own address. */
+/* Send one script line. Returns 0 on success. The line appears
+   in the sending side's log through the core's send echo:
+   omni_core_send_chat() fires the registered on_chat - the
+   wrapper dw_chat - once on success. dw_chat forwards it to
+   the frontend for display and then ignores it for the state
+   machine, because every reaction is gated on the sender
+   address being the demo peer's, and the echo carries our own
+   address. (An earlier version of the driver synthesized this
+   echo itself; that moved into the core with the self-
+   reception rework, see docs/development.md.) */
 static int demo_say(omni_demo *d, const char *text) {
   if (omni_core_send_chat(text) != 0) {
     demo_fail(d, "chat send failed");
     return -1;
-  }
-  if (d->real.on_chat) {
-    d->real.on_chat(d->real.ud, "", omni_core_my_nick(), text);
   }
   return 0;
 }

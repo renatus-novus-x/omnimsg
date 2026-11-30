@@ -251,10 +251,11 @@ static void handle_line(char *line)
 		return;
 	}
 	if (line[0]) {
+		/* No local echo here: the core fires on_chat once for
+		   a successful send, which is what lands the line in
+		   the log. */
 		if (omni_core_send_chat(line) != 0) {
 			set_status("[error] send failed");
-		} else {
-			append_log(line); /* own echo */
 		}
 	}
 }

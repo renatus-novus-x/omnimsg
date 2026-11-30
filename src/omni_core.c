@@ -430,6 +430,49 @@ static int parse_hello_packet(const char *pkt,
   return 0;
 }
 
+/* 1 when a received packet originated from this node itself:
+   its source address is one of this machine's own interface
+   addresses AND its nick is byte-identical to ours. A multi-
+   homed machine hears its own broadcasts on its other
+   interfaces; without this filter it would register itself as
+   a peer, answer its own hello, and display its own chat lines
+   a second time next to the local echo (observed on Windows,
+   where one line came back up to five times, once per
+   destination/interface pair).
+
+   Both conditions are required. Address alone would also drop
+   real peers whose packets arrive carrying this host's own
+   address - the hfsnet relay rig presents both guests' traffic
+   with the host's LAN address - but their nicks differ, so they
+   pass. Nick alone would drop a different machine whose user
+   happened to choose the same nick.
+
+   The nick is compared in the WIRE encoding (nick_wire against
+   g_nick_wire): the parsers hand over the nick exactly as it
+   arrived, and our own packets carry exactly g_nick_wire, so
+   byte equality is the precise "did I send this" test.
+   Comparing after conversion to the local encoding could
+   conflate two distinct wire nicks that convert to the same
+   local string (unrepresentable characters become '?') and
+   drop a real peer.
+
+   Two instances of omnimsg on one machine with the SAME nick
+   are indistinguishable from self under this rule and will not
+   see each other; that is accepted (IP Messenger collapses
+   same-identity endpoints the same way). Give simultaneous
+   instances distinct --nick values and they are normal peers:
+   the address matches but the nick does not. */
+static int is_self_packet(const struct sockaddr_in *from,
+                          const char *nick_wire) {
+  if (!from || !nick_wire) {
+    return 0;
+  }
+  if (strcmp(nick_wire, g_nick_wire) != 0) {
+    return 0;
+  }
+  return sock_is_local_ip(from->sin_addr.s_addr);
+}
+
 /* Returns 1 when a new peer entry was created, 0 when an
    existing entry was refreshed (or nothing was recorded). */
 static int peer_touch(const char *ip, const char *nick_local) {
@@ -1563,6 +1606,9 @@ void omni_core_poll(void) {
       char hnick[MAX_NICK];
       if (parse_hello_packet(buf, hnick, (int)sizeof(hnick)) == 0) {
         char nick_local[MAX_NICK * 2];
+        if (is_self_packet(&from, hnick)) {
+          continue; /* own hello coming back: not a peer */
+        }
         text_wire_to_local(hnick, nick_local, (int)sizeof(nick_local));
         if (peer_touch(inet_ntoa(from.sin_addr), nick_local)) {
           /* Newly learned from its OM0: answer with one unicast
@@ -1582,6 +1628,10 @@ void omni_core_poll(void) {
       if (parse_chat_packet(buf, from_nick, (int)sizeof(from_nick),
                             from_text, (int)sizeof(from_text)) == 0) {
         char nick_local[MAX_NICK * 2];
+        if (is_self_packet(&from, from_nick)) {
+          continue; /* own line coming back: the send echo is
+                       the one display of it */
+        }
         char text_local[MAX_TEXT * 2];
         text_wire_to_local(from_nick, nick_local, (int)sizeof(nick_local));
         text_wire_to_local(from_text, text_local, (int)sizeof(text_local));
@@ -1602,6 +1652,9 @@ void omni_core_poll(void) {
       uint64_t osz = 0;
       if (parse_offer_msg(buf, onick, (int)sizeof(onick), &oid, &otcp, oname, (int)sizeof(oname), &osz) == 0) {
         char onick_local[MAX_NICK * 2];
+        if (is_self_packet(&from, onick)) {
+          continue; /* own offer coming back: not a remote file */
+        }
         char oname_local[MAX_TEXT * 2];
         text_wire_to_local(onick, onick_local, (int)sizeof(onick_local));
         text_wire_to_local(oname, oname_local, (int)sizeof(oname_local));
@@ -1646,6 +1699,28 @@ int omni_core_send_chat(const char *text) {
   text_local_to_wire(text, line_wire, (int)sizeof(line_wire));
   format_chat_packet(pkt, (int)sizeof(pkt), g_nick_wire, line_wire);
   rc = sendto_all_dests(g_udp, pkt);
+  if (rc == 0 && g_cb.on_chat) {
+    /* The one local echo of an own line, owned by the core so
+       every frontend (and the demo driver) shows it exactly
+       once, in the same "[ip] nick: text" shape as a received
+       line. The network can never produce a second copy:
+       is_self_packet() drops our own packets when they come
+       back. The address shown is our primary local address
+       toward the first broadcast destination (127.0.0.1 when
+       it cannot be determined). */
+    char ip_str[16];
+    struct in_addr a;
+    uint32_t addr = 0;
+    if (g_ndests > 0) {
+      addr = sock_local_ip_toward(inet_ntoa(g_dests[0].sin_addr));
+    }
+    a.s_addr = addr;
+    if (a.s_addr == 0) {
+      a.s_addr = htonl(0x7f000001u); /* 127.0.0.1 */
+    }
+    snprintf(ip_str, sizeof(ip_str), "%s", inet_ntoa(a));
+    g_cb.on_chat(g_cb.ud, ip_str, g_nick_local, text);
+  }
   return rc;
 }
 

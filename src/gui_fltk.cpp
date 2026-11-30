@@ -163,12 +163,10 @@ static void do_send() {
   const char *t = g_input->value();
   if (!t || !t[0]) return;
   std::string core_text = to_core(t);
+  /* No local echo here: the core fires on_chat once for a
+     successful send, which is what lands the line in the log. */
   if (omni_core_send_chat(core_text.c_str()) != 0) {
     log_append("[error] send failed");
-  } else {
-    /* Local echo: our own broadcast is not guaranteed to loop
-       back on every stack, so show the sent line here. */
-    log_append(g_my_nick_disp + ": " + std::string(t));
   }
   g_input->value("");
   g_input->take_focus();
