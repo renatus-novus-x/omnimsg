@@ -91,6 +91,16 @@ static char g_nick_wire[MAX_NICK];
 static char g_nick_local[OMNI_MAX_NICK * 2];
 static uint16_t g_tcp_port = 0;
 static omni_peer_info g_peers[MAX_PEERS];
+/* This node's own member-list entry, registered locally by
+   self_register() during omni_core_init(). Deliberately NOT a
+   g_peers[] slot: the peer table is driven by received packets
+   (peer_touch) and the expiry sweep, while the self entry must
+   be neither refreshed by packets (own packets are dropped by
+   is_self_packet before they can reach the table) nor expired.
+   omni_core_peer_count()/omni_core_peer_at() present it as
+   index 0, ahead of the remote peers. */
+static omni_peer_info g_self_peer;
+static int g_self_valid = 0;
 static omni_offer_info g_offer_view[MAX_OFFERS];
 static time_t g_last_hello = 0;
 
@@ -527,6 +537,51 @@ static void peers_expire(void) {
   if (changed && g_cb.on_peers_changed) {
     g_cb.on_peers_changed(g_cb.ud);
   }
+}
+
+/* Register this node's own entry for the member list.
+
+   IP Messenger shows the local user in Members: its receive
+   path has no self-skip, so the node's own presence is
+   registered when the startup broadcast loops back from the
+   primary address (only alias copies arriving from the node's
+   OTHER own addresses are filtered, by CheckSelfAlias). That
+   makes the display depend on the stack looping broadcasts
+   back, which several of our stacks do not guarantee, so
+   omnimsg inserts the entry locally instead: the same visible
+   result on every platform, with no packet involved. Own
+   packets stay filtered exactly as before, so the entry can
+   never be duplicated or refreshed by the packet path.
+
+   The address shown is the local address toward the first
+   broadcast destination, falling back to the first local
+   interface address - the same address the send echo reports -
+   or 0.0.0.0 when no local interface address can be determined
+   at all; frontends render that case as a bare "(self)"
+   without an address.
+
+   Does not fire on_peers_changed: this runs inside
+   omni_core_init(), before the frontend's UI exists (the
+   FLTK window is created after init), and every frontend
+   renders the member list once after init returns. */
+static void self_register(void) {
+  uint32_t addr = 0;
+  struct in_addr a;
+  if (g_ndests > 0) {
+    addr = sock_local_ip_toward(inet_ntoa(g_dests[0].sin_addr));
+  }
+  if (addr == 0) {
+    addr = sock_first_local_ip();
+  }
+  memset(&g_self_peer, 0, sizeof(g_self_peer));
+  a.s_addr = addr;
+  copy_bounded(g_self_peer.ip, (int)sizeof(g_self_peer.ip),
+               inet_ntoa(a));
+  copy_bounded(g_self_peer.nick, (int)sizeof(g_self_peer.nick),
+               g_nick_local);
+  g_self_peer.last_seen = (long)time(NULL);
+  g_self_peer.is_self = 1;
+  g_self_valid = 1;
 }
 
 static void send_hello(void) {
@@ -1519,6 +1574,8 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   }
   memset(g_offers, 0, sizeof(g_offers));
   memset(g_peers, 0, sizeof(g_peers));
+  memset(&g_self_peer, 0, sizeof(g_self_peer));
+  g_self_valid = 0;
   memset(g_hello_replies, 0, sizeof(g_hello_replies));
   deferred_gets_clear();
   g_poll_seq = 0;
@@ -1670,6 +1727,11 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   }
 #endif
 
+  /* After the nickname is final (the X68000 default-nick IP
+     suffix above) and the destinations are known: register
+     the self entry for the member list. */
+  self_register();
+
   g_ready = 1;
   send_hello();
   /* One startup re-send, 5 s later, in case the first hello (or
@@ -1681,6 +1743,7 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
 }
 
 void omni_core_shutdown(void) {
+  g_self_valid = 0;
   memset(g_hello_replies, 0, sizeof(g_hello_replies));
   /* Queued deferred downloads are dropped silently: the process
      is going away, and their completion callbacks never fire. */
@@ -1960,7 +2023,7 @@ int omni_core_get_deferred(uint32_t id) {
 }
 
 int omni_core_peer_count(void) {
-  int n = 0;
+  int n = g_self_valid ? 1 : 0;
   int i;
   for (i = 0; i < MAX_PEERS; i++) {
     if (g_peers[i].ip[0]) n++;
@@ -1972,6 +2035,12 @@ const omni_peer_info *omni_core_peer_at(int idx) {
   int i;
   if (idx < 0) {
     return NULL;
+  }
+  if (g_self_valid) {
+    if (idx == 0) {
+      return &g_self_peer;
+    }
+    idx--;
   }
   for (i = 0; i < MAX_PEERS; i++) {
     if (g_peers[i].ip[0]) {

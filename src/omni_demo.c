@@ -129,11 +129,12 @@ static uint32_t parse_ipv4(const char *s) {
 }
 
 /* Pick the demo peer (the first peer-table entry that is not
-   this machine itself: a multi-homed machine hears its own
-   broadcasts on its other interfaces and registers itself,
-   observed on the Windows PC with its Tailscale address) and
-   decide the role: the smaller (IP, then nick) initiates.
-   Returns 1 when a peer was chosen. */
+   this machine itself: the core's own member-list entry is
+   skipped via its is_self marker, and a multi-homed machine
+   hears its own broadcasts on its other interfaces and
+   registers itself, observed on the Windows PC with its
+   Tailscale address) and decide the role: the smaller (IP,
+   then nick) initiates. Returns 1 when a peer was chosen. */
 static int demo_choose_peer(omni_demo *d) {
   const omni_peer_info *p = NULL;
   uint32_t my_ip, peer_ip;
@@ -145,6 +146,12 @@ static int demo_choose_peer(omni_demo *d) {
       uint32_t cand_ip;
       if (!cand) {
         continue;
+      }
+      if (cand->is_self) {
+        continue; /* the core's own member-list entry: never
+                     the demo peer (its address can be 0.0.0.0,
+                     which the local-address test below cannot
+                     recognise as ours) */
       }
       cand_ip = parse_ipv4(cand->ip);
       if (cand_ip != 0 && sock_is_local_ip(htonl(cand_ip))) {

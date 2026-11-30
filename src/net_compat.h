@@ -747,6 +747,99 @@ static inline int net_broadcast_addrs(uint32_t *out, int max) {
 #endif
 }
 
+/* First local IPv4 address (s_addr, network byte order) of
+   this machine, or 0 when none can be determined. A fallback
+   for display purposes (the member list's self entry) when
+   the route-based probe in sock_local_ip_toward() finds
+   nothing. X68000: the first entry of the TI interface list.
+   Windows: the first unicast address of the first up,
+   non-loopback adapter. POSIX: the first up, non-loopback
+   getifaddrs() entry. */
+static inline uint32_t sock_first_local_ip(void) {
+#if defined(__human68k__)
+  uint32_t addrs[4];
+  int n = omni_ti_local_addrs(addrs, 4);
+  return (n > 0) ? addrs[0] : 0;
+#elif defined(_WIN32)
+  ULONG len = 16 * 1024;
+  IP_ADAPTER_ADDRESSES *buf = (IP_ADAPTER_ADDRESSES *)malloc(len);
+  IP_ADAPTER_ADDRESSES *a;
+  ULONG rc;
+  uint32_t result = 0;
+  if (!buf) {
+    return 0;
+  }
+  rc = GetAdaptersAddresses(AF_INET,
+                            GAA_FLAG_SKIP_ANYCAST |
+                            GAA_FLAG_SKIP_MULTICAST |
+                            GAA_FLAG_SKIP_DNS_SERVER,
+                            NULL, buf, &len);
+  if (rc == ERROR_BUFFER_OVERFLOW) {
+    free(buf);
+    buf = (IP_ADAPTER_ADDRESSES *)malloc(len);
+    if (!buf) {
+      return 0;
+    }
+    rc = GetAdaptersAddresses(AF_INET,
+                              GAA_FLAG_SKIP_ANYCAST |
+                              GAA_FLAG_SKIP_MULTICAST |
+                              GAA_FLAG_SKIP_DNS_SERVER,
+                              NULL, buf, &len);
+  }
+  if (rc != NO_ERROR) {
+    free(buf);
+    return 0;
+  }
+  for (a = buf; a && result == 0; a = a->Next) {
+    IP_ADAPTER_UNICAST_ADDRESS *u;
+    if (a->OperStatus != IfOperStatusUp) {
+      continue;
+    }
+    if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+      continue;
+    }
+    for (u = a->FirstUnicastAddress; u; u = u->Next) {
+      struct sockaddr_in *sin;
+      if (!u->Address.lpSockaddr ||
+          u->Address.lpSockaddr->sa_family != AF_INET) {
+        continue;
+      }
+      sin = (struct sockaddr_in *)u->Address.lpSockaddr;
+      if (sin->sin_addr.s_addr != 0) {
+        result = sin->sin_addr.s_addr;
+        break;
+      }
+    }
+  }
+  free(buf);
+  return result;
+#else
+  struct ifaddrs *list = NULL;
+  struct ifaddrs *it;
+  uint32_t result = 0;
+  if (getifaddrs(&list) != 0) {
+    return 0;
+  }
+  for (it = list; it; it = it->ifa_next) {
+    if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) {
+      continue;
+    }
+    if (!(it->ifa_flags & IFF_UP)) {
+      continue;
+    }
+    if (it->ifa_flags & IFF_LOOPBACK) {
+      continue;
+    }
+    result = ((struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr;
+    if (result != 0) {
+      break;
+    }
+  }
+  freeifaddrs(list);
+  return result;
+#endif
+}
+
 /* Local IPv4 address (s_addr, network byte order) used to talk
    to the peer at dst_ip (dotted string); 0 when it cannot be
    determined. The demo driver uses it to pick the initiator /

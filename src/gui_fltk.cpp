@@ -96,7 +96,19 @@ static void refresh_members() {
   for (int i = 0; i < n; i++) {
     const omni_peer_info *p = omni_core_peer_at(i);
     if (!p) continue;
-    std::string row = to_display(p->nick) + " (" + p->ip + ")";
+    std::string row;
+    if (p->is_self) {
+      /* The core's own entry: marked "(self)"; the address
+         is omitted when the stack could not determine one
+         (ip is then "0.0.0.0"). */
+      row = to_display(p->nick);
+      if (strcmp(p->ip, "0.0.0.0") != 0) {
+        row += " (" + std::string(p->ip) + ")";
+      }
+      row += " (self)";
+    } else {
+      row = to_display(p->nick) + " (" + p->ip + ")";
+    }
     g_members->add(row.c_str());
   }
 }

@@ -51,6 +51,7 @@ Interactive commands:
 ```bash
   /help                show help
   /quit                exit
+  /members             list the members on the LAN (including yourself)
   /send <path>         offer a file to everyone on the LAN
   /files               list files offered by others
   /get <id>            download an offered file (saved as recv_<name>,
@@ -59,6 +60,14 @@ Interactive commands:
 On X68000, /send serves one receiver: the TCP listener starts first,
 the offer is broadcast second, and the wait for a receiver is bounded
 (60 seconds, using poll()).
+
+Your own messages are echoed locally exactly once; packets that
+originate from your own machine under your own nickname are ignored
+on receive, so running two instances on one machine works cleanly
+as long as they use distinct `--nick` values. The member list
+does include yourself: the core registers your own entry locally
+at startup (marked "(self)"), so it is shown on every platform
+whether or not the network stack loops your own broadcasts back.
 
 Japanese text: nicknames, messages and file names travel as
 Shift_JIS. X68000 and a Japanese Windows console (CP932) use that

@@ -76,6 +76,7 @@ static void usage(const char *prog) {
     "Interactive commands:\n"
     "  /quit\n"
     "  /help\n"
+    "  /members\n"
     "  /files\n"
     "  /send <path>         broadcast file offer (TCP on UDP+1)\n"
     "  /get <id>            download offered file\n",
@@ -416,6 +417,28 @@ static int stdin_poll_line_x68k(char *out, int out_size) {
 
 /* ---------------- commands ---------------- */
 
+static void members_list(void) {
+  int i;
+  int n = omni_core_peer_count();
+  printf("\nMembers:\n");
+  for (i = 0; i < n; i++) {
+    const omni_peer_info *p = omni_core_peer_at(i);
+    if (!p) continue;
+    if (p->is_self && strcmp(p->ip, "0.0.0.0") == 0) {
+      /* Own entry, address unknown on this stack. */
+      printf("  %s (self)\n", p->nick);
+    } else if (p->is_self) {
+      printf("  %s (%s) (self)\n", p->nick, p->ip);
+    } else {
+      printf("  %s (%s)\n", p->nick, p->ip);
+    }
+  }
+  if (n == 0) {
+    printf("  (none)\n");
+  }
+  printf("> ");
+}
+
 static void offers_list(void) {
   int any = 0;
   int i;
@@ -442,8 +465,13 @@ static void handle_user_line(const char *line) {
   }
 
   if (strcmp(line, "/help") == 0) {
-    printf("Commands:\n  /quit\n  /help\n  /files\n  /send <path>\n  /get <id>\n");
+    printf("Commands:\n  /quit\n  /help\n  /members\n  /files\n  /send <path>\n  /get <id>\n");
     printf("> ");
+    return;
+  }
+
+  if (strcmp(line, "/members") == 0) {
+    members_list();
     return;
   }
 

@@ -36,6 +36,8 @@ typedef struct {
   char nick[OMNI_MAX_NICK * 2]; /* local encoding */
   char ip[16];                  /* dotted IPv4 */
   long last_seen;               /* time_t seconds */
+  int is_self;                  /* 1 for this node's own entry
+                                   (index 0 of the peer table) */
 } omni_peer_info;
 
 typedef struct {
@@ -144,8 +146,16 @@ int omni_core_get(uint32_t id);
    transfers non-blocking is future work. */
 int omni_core_get_deferred(uint32_t id);
 
-/* Peer table (for member lists). Count may change between
-   calls; re-read after on_peers_changed. */
+/* Peer table (for member lists). Index 0 is this node's own
+   entry (is_self set): the core registers it locally during
+   omni_core_init(), so Members shows the local user on every
+   platform whether or not the stack loops our own broadcasts
+   back; the self entry never expires. Remote peers follow.
+   The core does NOT fire on_peers_changed for the self
+   registration - it happens inside omni_core_init(), before
+   the frontend's UI exists; every frontend renders the member
+   list once after init, which picks the entry up. Count may
+   change between calls; re-read after on_peers_changed. */
 int omni_core_peer_count(void);
 const omni_peer_info *omni_core_peer_at(int idx);
 
