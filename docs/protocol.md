@@ -24,6 +24,26 @@ OM1|<nick>|<text>
   no second separator, and must not assume the packet is NUL
   terminated on the wire (length is the UDP datagram length).
 
+## Presence (UDP)
+
+Packet format (text):
+
+```
+OM0|<nick>
+```
+
+- A client broadcasts OM0 when it starts, once more 5 seconds
+  later (in case the first packet or replies to it were lost),
+  and then every 45 seconds.
+- Receivers keep a peer table keyed by (sender host, nick). A peer
+  is also learned from any OM1 or OM2O packet, so presence works
+  even if an OM0 packet is lost.
+- A peer expires 135 seconds after the last packet heard from it.
+- Presence is informational only (member lists); chat and file
+  transfer do not depend on it.
+- Older builds without OM0 print it as an unknown packet; this is
+  cosmetic and does not affect chat or file transfer.
+
 ## Text encoding
 
 - All text on the wire (nicknames, chat text, file names) is
