@@ -251,7 +251,7 @@ static void dw_chat(void *ud, const char *from_ip, const char *nick,
          (the responder's deferred download covers the rest -
          see dw_offer). */
       if (demo_say(d, d->line5) == 0) {
-        if (omni_core_send_offer(DEMO_FILE_NAME) < 0) {
+        if (omni_core_send_offer(DEMO_FILE_NAME, NULL) < 0) {
           demo_fail(d, "file offer failed");
           break;
         }

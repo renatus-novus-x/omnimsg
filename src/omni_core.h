@@ -107,9 +107,13 @@ void omni_core_poll(void);
    display of an own line. */
 int omni_core_send_chat(const char *text);
 
-/* Offer a local file. Returns the new offer's transfer id
-   (> 0), or -1 on failure. */
-int omni_core_send_offer(const char *path);
+/* Offer a local file. Returns 0 on success, -1 on failure; on
+   success the new offer's id (a full uint32_t, exactly as it
+   travels on the wire) is stored in *out_id when out_id is
+   non-NULL. The id is deliberately NOT the return value: an id
+   with the top bit set would read as a negative int and be
+   mistaken for the -1 error. */
+int omni_core_send_offer(const char *path, uint32_t *out_id);
 
 /* Download a remote offer by id (blocking, like /get always was).
    Returns 0 on success. */

@@ -192,7 +192,7 @@ static void on_offer_btn(Fl_Widget *, void *) {
   const char *path = fc.filename();
   if (!path || !path[0]) return;
   std::string core_path = to_core(path);
-  if (omni_core_send_offer(core_path.c_str()) < 0) {
+  if (omni_core_send_offer(core_path.c_str(), NULL) < 0) {
     log_append("[error] offer failed (see status line)");
   }
 }

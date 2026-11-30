@@ -1859,7 +1859,7 @@ int omni_core_send_chat(const char *text) {
   return rc;
 }
 
-int omni_core_send_offer(const char *path) {
+int omni_core_send_offer(const char *path, uint32_t *out_id) {
   uint32_t id;
   if (!g_ready || !path || !path[0]) {
     return -1;
@@ -1894,7 +1894,10 @@ int omni_core_send_offer(const char *path) {
             o->name, (unsigned long long)o->size, (unsigned)id);
     rc = x68k_wait_and_serve_once(60000);
     tcp_server_stop();
-    return (rc == 0) ? (int)id : -1;
+    if (rc == 0 && out_id) {
+      *out_id = id;
+    }
+    return rc;
   }
 #else
   /* The standing TCP server was started at program startup. If it
@@ -1913,7 +1916,10 @@ int omni_core_send_offer(const char *path) {
     noticef("[info] offered file id=%u name=%s size=%llu bytes (tcp %u)",
             (unsigned)id, o->name, (unsigned long long)o->size, (unsigned)g_tcp_port);
   }
-  return (int)id;
+  if (out_id) {
+    *out_id = id;
+  }
+  return 0;
 #endif
 }
 

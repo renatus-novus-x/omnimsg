@@ -459,7 +459,7 @@ static void handle_user_line(const char *line) {
       printf("\n[error] usage: /send <path>\n> ");
       return;
     }
-    (void)omni_core_send_offer(path);
+    (void)omni_core_send_offer(path, NULL);
     printf("> ");
     return;
   }

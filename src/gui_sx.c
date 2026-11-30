@@ -225,7 +225,7 @@ static void handle_line(char *line)
 	if (strncmp(line, "/send ", 6) == 0) {
 		const char *path = line + 6;
 		while (*path == ' ') path++;
-		if (*path && omni_core_send_offer(path) < 0)
+		if (*path && omni_core_send_offer(path, NULL) < 0)
 			set_status("[error] offer failed");
 		return;
 	}
