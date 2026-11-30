@@ -894,13 +894,74 @@ static int serve_file_once(sock_t client) {
   return serve_send_stream(client, o);
 }
 
+#if defined(__human68k__)
+/* Staging reader for the download below. On the Keisoku Giken stack
+   a recv() call returns at most the input batch that is currently
+   buffered and discards any bytes beyond the requested length, so
+   reading a response with small exact-size recvs loses everything
+   past the first batch (raw-probe verified on pix68k + INETD,
+   2026-11-30: one 512-byte recv returned a complete 86-byte
+   response, while an 18/7/61 read pattern lost the tail). Read big
+   chunks into the stage and serve every smaller read from it. */
+typedef struct {
+  sock_t s;
+  uint8_t buf[2048];
+  int pos;
+  int len;
+} get_stage_t;
+
+/* Like recv(): returns up to `want` bytes (at least 1 on success),
+   0 or -1 on EOF/error. Leftover staged bytes are kept. */
+static int get_stage_recv(get_stage_t *st, void *out, int want) {
+  if (st->pos >= st->len) {
+    int n = (int)recv(st->s, (char *)st->buf, (int)sizeof(st->buf), 0);
+    if (n <= 0) {
+      return n;
+    }
+    st->pos = 0;
+    st->len = n;
+  }
+  {
+    int avail = st->len - st->pos;
+    int take = (avail < want) ? avail : want;
+    memcpy(out, st->buf + st->pos, (size_t)take);
+    st->pos += take;
+    return take;
+  }
+}
+
+/* Exact-size read through the stage; 0 on success, -1 on failure. */
+static int get_stage_read(get_stage_t *st, void *out, int len) {
+  uint8_t *p = (uint8_t *)out;
+  while (len > 0) {
+    int n = get_stage_recv(st, p, len);
+    if (n <= 0) {
+      return -1;
+    }
+    p += n;
+    len -= n;
+  }
+  return 0;
+}
+#endif /* __human68k__ */
+
 static int download_file(const offer_t *o) {
   if (!o) return -1;
+#if defined(__human68k__)
+  get_stage_t stage;
+#endif
 
   sock_t s = socket(AF_INET, SOCK_STREAM, 0);
   if (s == INVALID_SOCKET) {
     return -1;
   }
+#if defined(__human68k__)
+  {
+    stage.s = s;
+    stage.pos = 0;
+    stage.len = 0;
+  }
+#endif
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -926,7 +987,11 @@ static int download_file(const offer_t *o) {
   }
 
   uint8_t resp[18];
+#if defined(__human68k__)
+  if (get_stage_read(&stage, resp, (int)sizeof(resp)) < 0) {
+#else
   if (sock_recv_all(s, resp, (int)sizeof(resp)) < 0) {
+#endif
     noticef("[error] response header recv failed");
     sock_close(s);
     return -1;
@@ -957,7 +1022,11 @@ static int download_file(const offer_t *o) {
 
   char name_wire[513];
   memset(name_wire, 0, sizeof(name_wire));
+#if defined(__human68k__)
+  if (get_stage_read(&stage, name_wire, (int)nlen) < 0) {
+#else
   if (sock_recv_all(s, name_wire, (int)nlen) < 0) {
+#endif
     noticef("[error] name recv failed");
     sock_close(s);
     return -1;
@@ -1053,7 +1122,11 @@ static int download_file(const offer_t *o) {
   int io_failed = 0;
   while (remain > 0) {
     int want = (remain > sizeof(buf)) ? (int)sizeof(buf) : (int)remain;
+#if defined(__human68k__)
+    int n = get_stage_recv(&stage, buf, want);
+#else
     int n = (int)recv(s, (char *)buf, (size_t)want, 0);
+#endif
     if (n <= 0) {
       io_failed = 1;
       break;
