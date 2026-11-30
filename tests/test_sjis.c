@@ -1,7 +1,7 @@
 /*
   test_sjis.c - unit tests for the Shift_JIS handling: the byte
   level helpers in src/sjis.h, the SJIS-aware packet parsers and
-  file-name handling in src/omnimsg.c, and (on POSIX hosts) the
+  file-name handling in src/omni_core.c, and (on POSIX hosts) the
   UTF-8 <-> Shift_JIS conversion in src/net_compat.h.
 
   The point of most cases: in Shift_JIS the trail byte of a
@@ -16,7 +16,7 @@
 */
 
 #define main omnimsg_app_main
-#include "../src/omnimsg.c"
+#include "../src/omni_core.c"
 #undef main
 
 static int failures = 0;

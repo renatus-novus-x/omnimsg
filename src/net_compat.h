@@ -18,7 +18,14 @@
       and 68000 (big-endian) interoperate.
 */
 
+/* getifaddrs() (used by net_broadcast_addrs below) needs the
+   default feature set under -std=c99 on glibc. */
+#if !defined(_WIN32) && !defined(__human68k__) && !defined(_DEFAULT_SOURCE)
+  #define _DEFAULT_SOURCE 1
+#endif
+
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -32,8 +39,12 @@
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
   #endif
+  #ifndef _WIN32_WINNT
+    #define _WIN32_WINNT 0x0600 /* GetAdaptersAddresses + OnLinkPrefixLength */
+  #endif
   #include <winsock2.h>
   #include <ws2tcpip.h>
+  #include <iphlpapi.h>
   typedef SOCKET sock_t;
 #else
   #include <sys/types.h>
@@ -44,6 +55,10 @@
   #include <errno.h>
   #if !defined(__human68k__)
     #include <fcntl.h>
+    #include <ifaddrs.h>
+    #include <net/if.h>
+  #else
+    #include <x68k/dos.h> /* dos_mep/dos_psp, _dos_getpdb (TI query) */
   #endif
   typedef int sock_t;
 #endif
@@ -391,6 +406,513 @@ static inline int text_wire_to_local(const char *in, char *out, int out_size) {
 /* Truncate a local-encoding string in place to at most max_bytes
    bytes without splitting a character. The local encoding is
    Shift_JIS on Windows / X68000 and UTF-8 on POSIX hosts. */
+/* ---------- broadcast destination discovery ----------
+   The core sends OM0/OM1/OM2O to the subnet-directed broadcast
+   address of every local interface (see docs/protocol.md,
+   "Broadcast addressing"). The directed address is the
+   interface address with all host bits set, e.g. 192.168.11.255
+   on 192.168.11.0/24. The limited broadcast 255.255.255.255 is
+   NOT equivalent in practice: the X68000 TCPPACK stack
+   (INETD.X) does not treat it as a broadcast address at all and
+   silently drops such packets (measured 2026-11-29). */
+
+#if defined(__human68k__)
+/* TCPPACK's driver interface ("TI") can report the interface
+ * list, including each interface's own broadcast address -- the
+ * only way to learn the real netmask under the resident stack,
+ * since libsocket cannot. The entry point is found the way
+ * TCPPACK's own network library does it: walk the DOS memory
+ * chain for the resident block whose program area starts with
+ * "TCP/IP"; the entry point is 8 bytes in. Calling convention:
+ * D0 = function code (6 = get_iface_list), A0 = argument (NULL),
+ * result in D0. The iface record layout mirrors TCPPACK's
+ * network.h (address fields at offsets 52/56/60); every
+ * candidate entry is validated with the invariant
+ * broadcast == ip | ~mask before it is trusted, and every
+ * pointer is range-checked before it is followed, so a stack
+ * without this call simply yields "not found". Verified against
+ * INETD.X 1.20 (pix68k) 2026-11-29: it reported
+ * 192.168.11.21 / 255.255.255.0 / 192.168.11.255. */
+struct omni_ti_iface {
+  struct omni_ti_iface *next; /* 0 */
+  char *name;                 /* 4 */
+  void *funcs[10];            /* 8..47 */
+  int mtu;                    /* 48 */
+  uint32_t my_ip_addr;        /* 52 */
+  uint32_t net_mask;          /* 56 */
+  uint32_t broad_cast;        /* 60 */
+};
+
+static inline void *omni_ti_find_entry(void) {
+  struct dos_psp *psp = _dos_getpdb();
+  char *cur = (char *)psp - sizeof(struct dos_mep);
+  int i;
+  for (i = 0; i < 1024 && cur; i++) {
+    struct dos_mep *mep = (struct dos_mep *)cur;
+    void *prev = mep->prev_mp;
+    if (((unsigned long)mep->parent_mp & 0xff000000UL) ==
+        0xff000000UL) {
+      const char *prog =
+          cur + sizeof(struct dos_mep) + sizeof(struct dos_psp);
+      if (memcmp(prog, "TCP/IP", 6) == 0) {
+        return (void *)(prog + 8);
+      }
+    }
+    if (!prev || (char *)prev >= cur ||
+        (unsigned long)prev < 0x2000UL) {
+      break;
+    }
+    cur = (char *)prev;
+  }
+  return NULL;
+}
+
+static inline long omni_ti_call(void *entry, long code, void *arg) {
+  /* The arguments must reach the driver in D0/A0 with the entry
+   * in A1. Bind them to those registers explicitly: moving them
+   * inside the asm template is unsafe, because the compiler may
+   * keep an operand in a register the template writes first
+   * (observed in the wild: entry held in D0 was overwritten by
+   * the function code, and the call jumped to address 6). */
+  register long d0v __asm__("d0") = code;
+  register void *a0v __asm__("a0") = arg;
+  register void *a1v __asm__("a1") = entry;
+  __asm__ volatile("jsr (%%a1)"
+                   : "+d"(d0v)
+                   : "a"(a0v), "a"(a1v)
+                   : "d1", "d2", "a2", "memory");
+  return d0v;
+}
+
+/* Fill out[] (s_addr values, network byte order) from the TI
+ * interface list. Returns the count (0 = unavailable). */
+static inline int omni_ti_broadcast_addrs(uint32_t *out, int max) {
+  void *entry = omni_ti_find_entry();
+  long top;
+  struct omni_ti_iface *it;
+  int n = 0, guard = 0;
+  if (!entry) {
+    return 0;
+  }
+  top = omni_ti_call(entry, 6 /* _TI_get_iface_list */, NULL);
+  if (top == 0 || top == -1 || (top & 1) ||
+      (unsigned long)top >= 0xC00000UL) {
+    return 0;
+  }
+  for (it = (struct omni_ti_iface *)top; it && guard < 16;
+       guard++) {
+    uint32_t ip, mask, bcast;
+    memcpy(&ip, &it->my_ip_addr, 4);
+    memcpy(&mask, &it->net_mask, 4);
+    memcpy(&bcast, &it->broad_cast, 4);
+    if (ip != 0 && bcast != 0 && (ip >> 24) != 127 &&
+        (ip | ~mask) == bcast) {
+      int dup = 0, i;
+      for (i = 0; i < n; i++) {
+        if (out[i] == bcast) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup && n < max) {
+        out[n++] = bcast;
+      }
+    }
+    if (!it->next) {
+      break;
+    }
+    if (((unsigned long)it->next & 1) ||
+        (unsigned long)it->next >= 0xC00000UL || it->next == it) {
+      break;
+    }
+    it = it->next;
+  }
+  return n;
+}
+
+/* Fill out[] with the local interface addresses themselves
+ * (s_addr values, network byte order) from the TI interface
+ * list, validated the same way as omni_ti_broadcast_addrs().
+ * Returns the count (0 = unavailable). */
+static inline int omni_ti_local_addrs(uint32_t *out, int max) {
+  void *entry = omni_ti_find_entry();
+  long top;
+  struct omni_ti_iface *it;
+  int n = 0, guard = 0;
+  if (!entry) {
+    return 0;
+  }
+  top = omni_ti_call(entry, 6 /* _TI_get_iface_list */, NULL);
+  if (top == 0 || top == -1 || (top & 1) ||
+      (unsigned long)top >= 0xC00000UL) {
+    return 0;
+  }
+  for (it = (struct omni_ti_iface *)top; it && guard < 16;
+       guard++) {
+    uint32_t ip, mask, bcast;
+    memcpy(&ip, &it->my_ip_addr, 4);
+    memcpy(&mask, &it->net_mask, 4);
+    memcpy(&bcast, &it->broad_cast, 4);
+    if (ip != 0 && bcast != 0 && (ip >> 24) != 127 &&
+        (ip | ~mask) == bcast) {
+      int dup = 0, i;
+      for (i = 0; i < n; i++) {
+        if (out[i] == ip) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup && n < max) {
+        out[n++] = ip;
+      }
+    }
+    if (!it->next) {
+      break;
+    }
+    if (((unsigned long)it->next & 1) ||
+        (unsigned long)it->next >= 0xC00000UL || it->next == it) {
+      break;
+    }
+    it = it->next;
+  }
+  return n;
+}
+#endif /* __human68k__ */
+
+/* Directed broadcast for a host-order IPv4 address and prefix
+   length (clamped to 0..32), in host order. */
+static inline uint32_t omni_directed_broadcast(uint32_t ip_host_order,
+                                               int prefix_len) {
+  uint32_t mask;
+  if (prefix_len <= 0) {
+    return 0xFFFFFFFFu;
+  }
+  if (prefix_len >= 32) {
+    return ip_host_order;
+  }
+  mask = 0xFFFFFFFFu << (32 - prefix_len);
+  return ip_host_order | ~mask;
+}
+
+#define OMNI_MAX_BCAST_ADDRS 8
+
+/* Fill out[] with the subnet-directed broadcast addresses of
+   the local interfaces (each entry a struct in_addr s_addr,
+   network byte order) and return how many were found; 0 means
+   "could not determine any" and the caller falls back to
+   255.255.255.255. Duplicates are not removed here; the
+   caller dedupes. Interfaces that are down, loopback or have
+   no broadcast address are skipped. */
+static inline int net_broadcast_addrs(uint32_t *out, int max) {
+  if (!out || max <= 0) {
+    return 0;
+  }
+#if defined(_WIN32)
+  {
+    ULONG len = 16 * 1024;
+    IP_ADAPTER_ADDRESSES *buf = (IP_ADAPTER_ADDRESSES *)malloc(len);
+    IP_ADAPTER_ADDRESSES *a;
+    ULONG rc;
+    int n = 0;
+    if (!buf) {
+      return 0;
+    }
+    rc = GetAdaptersAddresses(AF_INET,
+                              GAA_FLAG_SKIP_ANYCAST |
+                              GAA_FLAG_SKIP_MULTICAST |
+                              GAA_FLAG_SKIP_DNS_SERVER,
+                              NULL, buf, &len);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+      free(buf);
+      buf = (IP_ADAPTER_ADDRESSES *)malloc(len);
+      if (!buf) {
+        return 0;
+      }
+      rc = GetAdaptersAddresses(AF_INET,
+                                GAA_FLAG_SKIP_ANYCAST |
+                                GAA_FLAG_SKIP_MULTICAST |
+                                GAA_FLAG_SKIP_DNS_SERVER,
+                                NULL, buf, &len);
+    }
+    if (rc != NO_ERROR) {
+      free(buf);
+      return 0;
+    }
+    for (a = buf; a && n < max; a = a->Next) {
+      IP_ADAPTER_UNICAST_ADDRESS *u;
+      if (a->OperStatus != IfOperStatusUp) {
+        continue;
+      }
+      if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+        continue;
+      }
+      for (u = a->FirstUnicastAddress; u && n < max; u = u->Next) {
+        struct sockaddr_in *sin;
+        uint32_t ip_host;
+        if (!u->Address.lpSockaddr ||
+            u->Address.lpSockaddr->sa_family != AF_INET) {
+          continue;
+        }
+        sin = (struct sockaddr_in *)u->Address.lpSockaddr;
+        ip_host = ntohl(sin->sin_addr.s_addr);
+        if (ip_host == 0) {
+          continue;
+        }
+        out[n++] = htonl(omni_directed_broadcast(
+            ip_host, (int)u->OnLinkPrefixLength));
+      }
+    }
+    free(buf);
+    return n;
+  }
+#elif defined(__human68k__)
+  {
+    /* Preferred: ask the stack itself via TI get_iface_list
+       (above); it returns the driver's own broadcast address.
+       Fallback for stacks without a usable TI answer: learn
+       the local IP from a throwaway UDP socket (connect()
+       sends nothing; getsockname() then reports the interface
+       address for that route) and derive the directed
+       broadcast with a /24 assumption. Note the fallback
+       cannot work under INETD.X, whose getsockname() only
+       reports addresses for bound sockets -- hence the TI
+       route first. (The core's display-address probes avoid
+       getsockname() entirely for the same reason; see
+       own_primary_addr() in omni_core.c.) */
+    int tn = omni_ti_broadcast_addrs(out, max);
+    if (tn > 0) {
+      return tn;
+    }
+    sock_t probe = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in dest;
+    struct sockaddr_in me;
+    socklen_t me_len;
+    const unsigned char *b;
+    uint32_t ip_host;
+    if (probe == INVALID_SOCKET) {
+      return 0;
+    }
+    memset(&dest, 0, sizeof(dest));
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons(24250);
+    {
+      unsigned char *db = (unsigned char *)&dest.sin_addr.s_addr;
+      db[0] = db[1] = db[2] = db[3] = 0xFF; /* 255.255.255.255 */
+    }
+    memset(&me, 0, sizeof(me));
+    me_len = (socklen_t)sizeof(me);
+    if (connect(probe, (struct sockaddr *)&dest,
+                (socklen_t)sizeof(dest)) != 0 ||
+        getsockname(probe, (struct sockaddr *)&me, &me_len) != 0) {
+      sock_close(probe);
+      return 0;
+    }
+    sock_close(probe);
+    b = (const unsigned char *)&me.sin_addr.s_addr;
+    if ((b[0] | b[1] | b[2] | b[3]) == 0) {
+      return 0;
+    }
+    ip_host = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+              ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+    out[0] = htonl(omni_directed_broadcast(ip_host, 24));
+    return 1;
+  }
+#else
+  {
+    struct ifaddrs *list = NULL;
+    struct ifaddrs *it;
+    int n = 0;
+    if (getifaddrs(&list) != 0) {
+      return 0;
+    }
+    for (it = list; it && n < max; it = it->ifa_next) {
+      if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) {
+        continue;
+      }
+      if (!(it->ifa_flags & IFF_UP)) {
+        continue;
+      }
+      if (it->ifa_flags & IFF_LOOPBACK) {
+        continue;
+      }
+      if (!(it->ifa_flags & IFF_BROADCAST) || !it->ifa_broadaddr) {
+        continue;
+      }
+      out[n++] = ((struct sockaddr_in *)it->ifa_broadaddr)
+                     ->sin_addr.s_addr;
+    }
+    freeifaddrs(list);
+    return n;
+  }
+#endif
+}
+
+/* First local IPv4 address (s_addr, network byte order) of
+   this machine, or 0 when none can be determined. A fallback
+   for display purposes (the member list's self entry) when
+   the route-based probe in sock_local_ip_toward() finds
+   nothing. X68000: the first entry of the TI interface list.
+   Windows: the first unicast address of the first up,
+   non-loopback adapter. POSIX: the first up, non-loopback
+   getifaddrs() entry. */
+static inline uint32_t sock_first_local_ip(void) {
+#if defined(__human68k__)
+  uint32_t addrs[4];
+  int n = omni_ti_local_addrs(addrs, 4);
+  return (n > 0) ? addrs[0] : 0;
+#elif defined(_WIN32)
+  ULONG len = 16 * 1024;
+  IP_ADAPTER_ADDRESSES *buf = (IP_ADAPTER_ADDRESSES *)malloc(len);
+  IP_ADAPTER_ADDRESSES *a;
+  ULONG rc;
+  uint32_t result = 0;
+  if (!buf) {
+    return 0;
+  }
+  rc = GetAdaptersAddresses(AF_INET,
+                            GAA_FLAG_SKIP_ANYCAST |
+                            GAA_FLAG_SKIP_MULTICAST |
+                            GAA_FLAG_SKIP_DNS_SERVER,
+                            NULL, buf, &len);
+  if (rc == ERROR_BUFFER_OVERFLOW) {
+    free(buf);
+    buf = (IP_ADAPTER_ADDRESSES *)malloc(len);
+    if (!buf) {
+      return 0;
+    }
+    rc = GetAdaptersAddresses(AF_INET,
+                              GAA_FLAG_SKIP_ANYCAST |
+                              GAA_FLAG_SKIP_MULTICAST |
+                              GAA_FLAG_SKIP_DNS_SERVER,
+                              NULL, buf, &len);
+  }
+  if (rc != NO_ERROR) {
+    free(buf);
+    return 0;
+  }
+  for (a = buf; a && result == 0; a = a->Next) {
+    IP_ADAPTER_UNICAST_ADDRESS *u;
+    if (a->OperStatus != IfOperStatusUp) {
+      continue;
+    }
+    if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+      continue;
+    }
+    for (u = a->FirstUnicastAddress; u; u = u->Next) {
+      struct sockaddr_in *sin;
+      if (!u->Address.lpSockaddr ||
+          u->Address.lpSockaddr->sa_family != AF_INET) {
+        continue;
+      }
+      sin = (struct sockaddr_in *)u->Address.lpSockaddr;
+      if (sin->sin_addr.s_addr != 0) {
+        result = sin->sin_addr.s_addr;
+        break;
+      }
+    }
+  }
+  free(buf);
+  return result;
+#else
+  struct ifaddrs *list = NULL;
+  struct ifaddrs *it;
+  uint32_t result = 0;
+  if (getifaddrs(&list) != 0) {
+    return 0;
+  }
+  for (it = list; it; it = it->ifa_next) {
+    if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) {
+      continue;
+    }
+    if (!(it->ifa_flags & IFF_UP)) {
+      continue;
+    }
+    if (it->ifa_flags & IFF_LOOPBACK) {
+      continue;
+    }
+    result = ((struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr;
+    if (result != 0) {
+      break;
+    }
+  }
+  freeifaddrs(list);
+  return result;
+#endif
+}
+
+/* Local IPv4 address (s_addr, network byte order) used to talk
+   to the peer at dst_ip (dotted string); 0 when it cannot be
+   determined. The demo driver uses it to pick the initiator /
+   responder role. Desktop stacks: a throwaway UDP connect() +
+   getsockname() probe (connect() on a datagram socket sends
+   nothing). X68000: the TI interface list, because under INETD.X
+   getsockname() only reports addresses for bound sockets. */
+static inline uint32_t sock_local_ip_toward(const char *dst_ip) {
+#if defined(__human68k__)
+  uint32_t addrs[4];
+  int n;
+  (void)dst_ip;
+  n = omni_ti_local_addrs(addrs, 4);
+  return (n > 0) ? addrs[0] : 0;
+#else
+  sock_t probe;
+  struct sockaddr_in dest;
+  struct sockaddr_in me;
+  socklen_t me_len;
+  uint32_t result = 0;
+  if (!dst_ip) {
+    return 0;
+  }
+  probe = socket(AF_INET, SOCK_DGRAM, 0);
+  if (probe == INVALID_SOCKET) {
+    return 0;
+  }
+  memset(&dest, 0, sizeof(dest));
+  dest.sin_family = AF_INET;
+  dest.sin_port = htons(24250);
+  if (inet_pton(AF_INET, dst_ip, &dest.sin_addr) != 1) {
+    sock_close(probe);
+    return 0;
+  }
+  memset(&me, 0, sizeof(me));
+  me_len = (socklen_t)sizeof(me);
+  if (connect(probe, (struct sockaddr *)&dest,
+              (socklen_t)sizeof(dest)) == 0 &&
+      getsockname(probe, (struct sockaddr *)&me, &me_len) == 0) {
+    result = me.sin_addr.s_addr;
+  }
+  sock_close(probe);
+  return result;
+#endif
+}
+
+/* 1 when ip (s_addr, network byte order) is one of this
+   machine's own interface addresses. A multi-homed machine
+   hears its own broadcasts on its other interfaces and can
+   register itself as a peer; the demo driver uses this to skip
+   such entries. Desktop: the source address chosen for a
+   datagram to a local destination is that destination itself.
+   X68000: membership in the TI interface list. */
+static inline int sock_is_local_ip(uint32_t ip) {
+#if defined(__human68k__)
+  uint32_t addrs[4];
+  int n = omni_ti_local_addrs(addrs, 4);
+  int i;
+  for (i = 0; i < n; i++) {
+    if (addrs[i] == ip) {
+      return 1;
+    }
+  }
+  return 0;
+#else
+  char dotted[16];
+  const unsigned char *b = (const unsigned char *)&ip;
+  snprintf(dotted, sizeof(dotted), "%u.%u.%u.%u", b[0], b[1], b[2],
+           b[3]);
+  return sock_local_ip_toward(dotted) == ip;
+#endif
+}
+
 static inline void text_truncate_local(char *s, int max_bytes) {
   if (!s || max_bytes < 0) {
     return;

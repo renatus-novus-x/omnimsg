@@ -37,6 +37,15 @@ build-win/
 omnimsg.x
 omnimsg.x.elf
 /test_serialize
+/test_broadcast
+/test_presence
+/test_self_filter
+/test_self_entry
+/test_deferred_get
+/test_recv_name
+omnimsg-sx.x
+/recv_*.bin
+/t_*.bin
 #bin/
 
 #Xcode files
@@ -46,3 +55,6 @@ xcuserdata
 #emacs
 *~
 XTAGS
+
+# SX build work area (elf2x68k-sx checkout fetched by sx/build_sx.sh)
+.sxbuild/

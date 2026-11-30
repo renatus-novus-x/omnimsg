@@ -7,6 +7,8 @@ Omni Messenger
 
 Omni Messenger (omnimsg): a minimal, serverless, cross-platform LAN messenger.
 
+![omnimsg demo: Windows and SX-Window exchanging messages and a file](docs/demo-windows-sx.gif)
+
 Features:
   - text chat (UDP broadcast within the same subnet)
   - file transfer (offered over UDP, downloaded over TCP, pull model)
@@ -17,6 +19,16 @@ Features:
       * Windows
       * macOS / Linux
       * X68000 (elf2x68k + libsocket, Human68k)
+
+Architecture
+------------
+Three frontends (console, FLTK GUI, SX-Window) drive one
+screen-less core through callbacks; platform differences stay
+in the compat layer under it.
+
+![Architecture](docs/architecture-en.png)
+
+Japanese version: docs/architecture-ja.png
 
 Usage
 -----
@@ -41,20 +53,52 @@ Interactive commands:
 ```bash
   /help                show help
   /quit                exit
+  /members             list the members on the LAN (including yourself)
   /send <path>         offer a file to everyone on the LAN
   /files               list files offered by others
   /get <id>            download an offered file (saved as recv_<name>,
+                       on X68000 as R<name><number> in 8.3 form,
                        never overwriting an existing file)
 ```
-On X68000, /send serves one receiver: the TCP listener starts first,
-the offer is broadcast second, and the wait for a receiver is bounded
-(60 seconds, using poll()).
+On X68000, /send serves one receiver without opening a TCP listener:
+the offer is broadcast with port 0, and when a receiver downloads,
+it asks the X68000 to connect out to it instead (reverse-fetch);
+the file is then pushed over that outbound connection. Because the
+receiver must be able to accept a connection, file transfer between
+two X68000 machines is not possible; transfers between X68000 and
+Windows / macOS / Ubuntu work in both directions.
+
+Your own messages are echoed locally exactly once; packets that
+originate from your own machine under your own nickname are ignored
+on receive, so running two instances on one machine works cleanly
+as long as they use distinct `--nick` values. The member list
+does include yourself: the core registers your own entry locally
+at startup (marked "(self)"), so it is shown on every platform
+whether or not the network stack loops your own broadcasts back.
 
 Japanese text: nicknames, messages and file names travel as
 Shift_JIS. X68000 and a Japanese Windows console (CP932) use that
 as-is; the macOS/Linux builds convert between the UTF-8 terminal
 and Shift_JIS automatically. Characters outside Shift_JIS cannot
 be sent.
+
+Demo mode
+---------
+The GUI frontends have an automatic demo mode for showing two
+machines talking to each other unattended. When a peer appears,
+the side with the smaller (IP, then nick) greets in Japanese,
+the other side introduces itself, they exchange two more chat
+lines, the first side offers a small text file
+(`demo-hello.txt`), the other downloads it automatically and
+confirms, and the first side closes. Each step waits at most
+about 20 seconds; on a timeout the demo stops quietly and the
+app keeps working normally.
+
+- FLTK GUI: start with `omnimsg-gui --demo`.
+- SX-Window GUI: put a file named `DEMO` in the folder the app
+  starts in (SX apps launched from the desktop get no arguments).
+
+The console version has no demo mode.
 Download
 --------
 - [omnimsg.exe (windows)](https://raw.githubusercontent.com/renatus-novus-x/omnimsg/main/bin/omnimsg.exe)
@@ -69,9 +113,18 @@ Windows / macOS / Linux:
   cmake -S . -B build
   cmake --build build
 ```
+This builds the console version and, when FLTK 1.3 is found, the
+GUI version (`omnimsg-gui`). The GUI is a single FLTK frontend for
+Windows / macOS / Ubuntu / NetBSD-x68k with a member list, chat
+log, file offer bar and input box (layout modeled on IP Messenger).
+
 X68000 (elf2x68k):
 ```bash
   make -f Makefile.x68k
+```
+SX-Window version (elf2x68k-sx environment required):
+```bash
+  bash sx/build_sx.sh        # produces omnimsg-sx.x
 ```
 Notes (X68000)
 --------------
@@ -80,9 +133,10 @@ Notes (X68000)
 - Keyboard input is non-blocking (IOCS _B_KEYSNS/_B_KEYINP), so incoming messages
   are displayed while you type; your partially typed line is redrawn afterwards.
   (Runtime verification on X68000 is still pending; see docs/development.md.)
-- The current elf2x68k libsocket does provide poll(): /send uses it to wait
-  for a receiver on the listen socket. On POSIX the main loop also waits
-  with poll() (stdin + UDP + TCP listen).
+- The current elf2x68k libsocket does provide poll(); on X68000 /send
+  no longer waits on a listen socket (see the reverse-fetch note
+  above). On POSIX the main loop waits with poll() (stdin + UDP +
+  TCP listen).
 - Sleeping uses IOCS _ONTIME via TRAP #15 to obtain a 1/100-second tick, then busy-waits.
 
 Documentation
