@@ -88,16 +88,19 @@ typedef struct {
 
 /* Returns 0 on success, -1 on a fatal setup error (message via
    on_notice when a callback is already registered), -2 for an
-   invalid nickname. Starts the TCP file server and broadcasts
-   the first presence hello. */
+   invalid nickname. Starts the TCP file server (not on X68000,
+   which never listens: its offers are reverse-fetch, see
+   omni_core_send_offer) and broadcasts the first presence
+   hello. */
 int omni_core_init(const omni_config *cfg, const omni_callbacks *cb);
 void omni_core_shutdown(void);
 
 /* Drive the core once: run presence upkeep, drain pending UDP
-   packets, execute due deferred downloads, serve one TCP
-   connection if pending. Non-blocking except that a deferred
-   download whose turn has come blocks for its transfer, like
-   omni_core_get() does. */
+   packets, execute due deferred downloads and queued reverse
+   serves, serve one TCP connection if pending. Non-blocking
+   except that a deferred download or reverse serve whose turn
+   has come blocks for its transfer, like omni_core_get()
+   does. */
 void omni_core_poll(void);
 
 /* Broadcast a chat message (local encoding). Returns 0 on success.
@@ -114,7 +117,16 @@ int omni_core_send_chat(const char *text);
    travels on the wire) is stored in *out_id when out_id is
    non-NULL. The id is deliberately NOT the return value: an id
    with the top bit set would read as a negative int and be
-   mistaken for the -1 error. */
+   mistaken for the -1 error.
+   Note: on X68000 the offer is REVERSE-FETCH (wire tcp_port
+   0) and this call returns at once, like everywhere else.
+   The X68000 build never accepts TCP connections (on the
+   Keisoku Giken INETD stack an inbound SYN permanently stops
+   the driver's networking - see docs/development.md,
+   2026-11-30); when a peer fetches the offer it asks with an
+   OM2R packet and the core connects out to the peer and
+   pushes the file from inside omni_core_poll(). One
+   successful reverse serve consumes the offer. */
 int omni_core_send_offer(const char *path, uint32_t *out_id);
 
 /* Download a remote offer by id (blocking, like /get always was).

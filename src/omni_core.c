@@ -10,7 +10,12 @@
   Wire protocol (docs/protocol.md):
     chat     OM1|<nick>|<text>
     offer    OM2O|<nick>|<id>|<tcp_port>|<name>|<size>
+             (tcp_port 0 = reverse fetch: the server cannot
+             accept TCP connections; see OM2R)
     presence OM0|<nick>            (hello; also learned from OM1/OM2O)
+    reverse  OM2R|<id>|<ip>|<tcp_port>
+             (fetch request for a port-0 offer: the server
+             connects OUT to ip:tcp_port and pushes the file)
     TCP      "OM2G"+u32 id / "OM2D"+u32 id+u64 size+u16 len+name+data
   All wire text is Shift_JIS; integers in the TCP header are
   big-endian and encoded byte by byte (net_serialize.h).
@@ -653,6 +658,23 @@ static void process_hello_replies(void) {
 /* ---------------- file offer protocol ----------------
    UDP Offer (text; nick and name are Shift_JIS):
      OM2O|<nick>|<id>|<tcp_port>|<name>|<size>
+     tcp_port 0 marks a REVERSE-FETCH offer: the offering node
+     cannot accept TCP connections (the X68000 build never
+     listens - see the note at omni_core_send_offer), so a
+     fetcher asks it to connect out instead:
+
+   UDP Reverse-fetch request (text):
+     OM2R|<id>|<ip>|<tcp_port>
+     Sent to every broadcast destination, like the other UDP
+     packets; only the node holding the offer as a LOCAL offer
+     acts on it. The server connects to ip:tcp_port (an address
+     the fetcher chooses, so relays that rewrite packet source
+     addresses cannot break the data path) and pushes the same
+     OM2D stream a pull download would have produced, without
+     waiting for an OM2G request first. One successful reverse
+     serve consumes the offer, matching the one-shot serving
+     X68000 offers have always had.
+
    TCP Request (binary):
      "OM2G" + u32(id_be)
 
@@ -893,7 +915,9 @@ static int parse_offer_msg(const char *pkt,
     for (int i = 0; i < flen; i++) { if (tmp[i] < '0' || tmp[i] > '9') return -1; }
     {
       unsigned long v = strtoul(tmp, NULL, 10);
-      if (v < 1 || v > 65535) return -1;
+      if (v > 65535) return -1;
+      /* 0 is valid: a reverse-fetch offer (the server cannot
+         accept connections; it connects out on OM2R). */
       *tcp_port_out = (uint16_t)v;
     }
 
@@ -924,7 +948,10 @@ static int parse_offer_msg(const char *pkt,
 /* ---------------- TCP file serving / downloading ---------------- */
 
 /* Send the OM2D response stream for a local offer over an
-   already-connected socket: header + name + file bytes. */
+   already-connected socket: header + name + file bytes. Used
+   by the pull path (serve_file_once, after the OM2G request)
+   and by the reverse path (process_revserve_reqs, where the
+   server initiated the connection and no request exists). */
 static int serve_send_stream(sock_t client, offer_t *o) {
   FILE *fp = fopen(o->path, "rb");
   if (!fp) {
@@ -974,6 +1001,7 @@ static int serve_send_stream(sock_t client, offer_t *o) {
   return 0;
 }
 
+#if !defined(__human68k__)
 static int serve_file_once(sock_t client) {
   /* Request: "OM2G" + u32(id_be) */
   uint8_t req[8];
@@ -991,6 +1019,7 @@ static int serve_file_once(sock_t client) {
   }
   return serve_send_stream(client, o);
 }
+#endif /* !__human68k__ */
 
 #if defined(__human68k__)
 /* Staging reader for the download below. On the Keisoku Giken stack
@@ -1043,23 +1072,15 @@ static int get_stage_read(get_stage_t *st, void *out, int len) {
 }
 #endif /* __human68k__ */
 
-static int download_file(const offer_t *o) {
+static int receive_stream(sock_t s, const offer_t *o);
+
+static int download_file_pull(const offer_t *o) {
   if (!o) return -1;
-#if defined(__human68k__)
-  get_stage_t stage;
-#endif
 
   sock_t s = socket(AF_INET, SOCK_STREAM, 0);
   if (s == INVALID_SOCKET) {
     return -1;
   }
-#if defined(__human68k__)
-  {
-    stage.s = s;
-    stage.pos = 0;
-    stage.len = 0;
-  }
-#endif
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -1074,6 +1095,7 @@ static int download_file(const offer_t *o) {
     return -1;
   }
 
+
   uint8_t req[8];
   memcpy(req, "OM2G", 4);
   write_be32(req + 4, o->id);
@@ -1084,6 +1106,27 @@ static int download_file(const offer_t *o) {
     return -1;
   }
 
+  {
+    int rc = receive_stream(s, o);
+    sock_close(s);
+    return rc;
+  }
+}
+
+/* Receive one OM2D stream (header + name + data) from an
+   already-connected socket and store it as download_file
+   always has (temporary .prt name, rename on success, never
+   overwrite). The caller owns the socket and closes it. Used
+   by the pull path (we connected and sent OM2G) and by the
+   reverse path (the server connected to us and pushed). */
+static int receive_stream(sock_t s, const offer_t *o) {
+#if defined(__human68k__)
+  get_stage_t stage;
+  stage.s = s;
+  stage.pos = 0;
+  stage.len = 0;
+#endif
+
   uint8_t resp[18];
 #if defined(__human68k__)
   if (get_stage_read(&stage, resp, (int)sizeof(resp)) < 0) {
@@ -1091,12 +1134,10 @@ static int download_file(const offer_t *o) {
   if (sock_recv_all(s, resp, (int)sizeof(resp)) < 0) {
 #endif
     noticef("[error] response header recv failed");
-    sock_close(s);
     return -1;
   }
   if (memcmp(resp, "OM2D", 4) != 0) {
     noticef("[error] bad response");
-    sock_close(s);
     return -1;
   }
 
@@ -1106,7 +1147,6 @@ static int download_file(const offer_t *o) {
 
   if (rid != o->id || nlen == 0 || nlen > 512) {
     noticef("[error] mismatched response");
-    sock_close(s);
     return -1;
   }
 
@@ -1114,7 +1154,6 @@ static int download_file(const offer_t *o) {
   if (fsize != o->size) {
     noticef("[error] size mismatch: offer=%llu response=%llu",
             (unsigned long long)o->size, (unsigned long long)fsize);
-    sock_close(s);
     return -1;
   }
 
@@ -1126,7 +1165,6 @@ static int download_file(const offer_t *o) {
   if (sock_recv_all(s, name_wire, (int)nlen) < 0) {
 #endif
     noticef("[error] name recv failed");
-    sock_close(s);
     return -1;
   }
   name_wire[nlen] = '\0';
@@ -1207,7 +1245,6 @@ static int download_file(const offer_t *o) {
   FILE *fp = fopen(partname, "wb");
   if (!fp) {
     noticef("[error] cannot open output file: %s", partname);
-    sock_close(s);
     return -1;
   }
 
@@ -1247,21 +1284,150 @@ static int download_file(const offer_t *o) {
   if (io_failed) {
     remove(partname);
     noticef("[error] transfer failed; partial file removed");
-    sock_close(s);
     return -1;
   }
 
   if (rename(partname, outname) != 0) {
     remove(partname);
     noticef("[error] cannot rename %s to %s", partname, outname);
-    sock_close(s);
     return -1;
   }
   noticef("[info] download complete: %s", outname);
-  sock_close(s);
   return 0;
 }
 
+/* Fetch a reverse-fetch offer (tcp_port 0): the server cannot
+   accept connections, so WE accept one. Open a temporary
+   listener on an ephemeral port, broadcast OM2R naming the
+   offer id and the address/port the server should connect to,
+   and receive the pushed OM2D stream on the accepted socket.
+   The OM2R is re-sent every few seconds while waiting (UDP
+   can lose the first one); the wait is bounded. */
+#define REVERSE_FETCH_TIMEOUT_MS 30000
+#define REVERSE_FETCH_RESEND_MS 5000
+
+#if defined(__human68k__)
+static int download_file_reverse(const offer_t *o) {
+  /* Receiving a push means accepting a connection, which is
+     exactly what this build must never do (see the note at
+     omni_core_send_offer). Port-0 offers are only ever made
+     by X68000 nodes, so this case is X68000-to-X68000, which
+     cannot be served either way on the TI-driver stacks:
+     fetch the file from a desktop node instead. */
+  noticef("[error] offer id=%u is a reverse-fetch offer; an X68000 cannot receive it",
+          (unsigned)o->id);
+  return -1;
+}
+#else
+static int download_file_reverse(const offer_t *o) {
+  sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
+  if (ls == INVALID_SOCKET) {
+    return -1;
+  }
+
+  {
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = htons(0); /* ephemeral */
+    if (bind(ls, (struct sockaddr *)&local, (socklen_t)sizeof(local)) == SOCKET_ERROR ||
+        listen(ls, 1) == SOCKET_ERROR) {
+      sock_close(ls);
+      return -1;
+    }
+  }
+
+  /* The address the server should connect back to: our own
+     address on the route toward the server. It travels inside
+     OM2R explicitly - the packet's source address is NOT used,
+     because a relay (hfsnet) can present a different source
+     address than the fetcher's real one. */
+  {
+    struct sockaddr_in bound;
+    socklen_t bl = (socklen_t)sizeof(bound);
+    uint32_t my_ip_be;
+    uint16_t my_port;
+    char my_ip_str[16];
+    char host_str[16];
+    uint32_t deadline;
+    uint32_t last_send = 0;
+    int rc = -1;
+
+    if (getsockname(ls, (struct sockaddr *)&bound, &bl) != 0) {
+      sock_close(ls);
+      return -1;
+    }
+    my_port = ntohs(bound.sin_port);
+    snprintf(host_str, sizeof(host_str), "%s", inet_ntoa(o->host));
+    my_ip_be = sock_local_ip_toward(host_str);
+    if (my_ip_be == 0) {
+      noticef("[error] cannot determine local address for reverse fetch");
+      sock_close(ls);
+      return -1;
+    }
+    {
+      struct in_addr a;
+      a.s_addr = my_ip_be;
+      snprintf(my_ip_str, sizeof(my_ip_str), "%s", inet_ntoa(a));
+    }
+    (void)sock_set_nonblock(ls);
+    noticef("[info] reverse fetch: asking %s to connect to %s:%u ...",
+            host_str, my_ip_str, (unsigned)my_port);
+
+    deadline = now_ms() + REVERSE_FETCH_TIMEOUT_MS;
+    while (!time_due(deadline, now_ms())) {
+      uint32_t now = now_ms();
+      if (last_send == 0 ||
+          (uint32_t)(now - last_send) >= REVERSE_FETCH_RESEND_MS) {
+        char msg[MAX_PKT];
+        snprintf(msg, sizeof(msg), "OM2R|%u|%s|%u",
+                 (unsigned)o->id, my_ip_str, (unsigned)my_port);
+        (void)sendto_all_dests(g_udp, msg);
+        last_send = now;
+      }
+#if defined(_WIN32)
+      Sleep(50);
+#else
+      {
+        struct pollfd pfd;
+        pfd.fd = (int)ls;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        (void)poll(&pfd, 1, 100);
+      }
+#endif
+      {
+        struct sockaddr_in cli;
+        socklen_t cl = (socklen_t)sizeof(cli);
+        sock_t c = accept(ls, (struct sockaddr *)&cli, &cl);
+        if (c != INVALID_SOCKET) {
+          noticef("[info] reverse connection from %s", inet_ntoa(cli.sin_addr));
+          (void)sock_set_block(c);
+          rc = receive_stream(c, o);
+          sock_close(c);
+          break;
+        }
+      }
+    }
+    if (rc != 0) {
+      noticef("[error] reverse fetch timed out");
+    }
+    sock_close(ls);
+    return rc;
+  }
+}
+#endif /* __human68k__ */
+
+static int download_file(const offer_t *o) {
+  if (!o) return -1;
+  if (o->tcp_port == 0) {
+    return download_file_reverse(o);
+  }
+  return download_file_pull(o);
+}
+
+#if !defined(__human68k__)
 static int tcp_server_start(uint16_t tcp_port) {
   sock_t s = socket(AF_INET, SOCK_STREAM, 0);
   if (s == INVALID_SOCKET) {
@@ -1294,6 +1460,7 @@ static int tcp_server_start(uint16_t tcp_port) {
   g_tcp_listen = s;
   return 0;
 }
+#endif /* !__human68k__ */
 
 static void tcp_server_stop(void) {
   if (g_tcp_listen != INVALID_SOCKET) {
@@ -1308,9 +1475,8 @@ static void tcp_server_poll_and_serve(void) {
   }
 
 #if defined(__human68k__)
-  /* X68000: the TCP listener is started on demand inside
-     /send (see x68k_wait_and_serve_once below), and this
-     function is called with no listener outside that wait.
+  /* The X68000 build never listens: its offers are reverse-
+     fetch (port 0) and serving happens in process_revserve_reqs.
      Nothing to do here. */
   return;
 #elif defined(_WIN32)
@@ -1353,40 +1519,208 @@ static void tcp_server_poll_and_serve(void) {
 #endif
 }
 
-#if defined(__human68k__)
-/* X68000 one-shot serve wait, called from send_offer with the
-   on-demand listener running: poll the listen socket for one
-   receiver, serve it, and report. Bounded by timeout_ms. */
-static int x68k_wait_and_serve_once(int timeout_ms) {
-  int waited = 0;
-  if (g_tcp_listen == INVALID_SOCKET) {
+/* ---------------- reverse-fetch serving (OM2R) ----------------
+   A fetcher of a port-0 offer broadcasts OM2R|<id>|<ip>|<port>
+   (see the offer protocol comment above). Requests are queued
+   during the receive drain and executed after it - the same
+   display-order discipline as deferred downloads: the connect
+   and push must not starve the drain or overtake chat that
+   arrived earlier. Executing a request connects OUT to the
+   fetcher and pushes the offer's OM2D stream; one successful
+   serve consumes the offer (X68000 offers have always been
+   one-shot). Requests for offers we do not hold locally are
+   ignored: every node hears the broadcast, only the owner
+   acts. A failed connect keeps the offer, so a later OM2R
+   can retry. */
+#define MAX_REVSERVE_REQS 4
+
+typedef struct {
+  int used;
+  uint32_t id;
+  struct in_addr dst;
+  uint16_t port;
+} revserve_req_t;
+
+static revserve_req_t g_revserve_reqs[MAX_REVSERVE_REQS];
+
+/* OM2R|<id>|<ip>|<port>: decimal and dotted-quad fields only,
+   never Shift_JIS text, so plain byte scanning is safe. */
+static int parse_revserve_msg(const char *pkt, uint32_t *id_out,
+                              uint32_t *ip_be_out,
+                              uint16_t *port_out) {
+  const char *p;
+  char tmp[64];
+  int n;
+
+  if (!pkt || strncmp(pkt, "OM2R|", 5) != 0) {
     return -1;
   }
-  while (waited < timeout_ms) {
-    struct pollfd pfd;
-    pfd.fd = (int)g_tcp_listen;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    if (poll(&pfd, 1, 200) > 0 && (pfd.revents & POLLIN)) {
-      struct sockaddr_in cli;
-      socklen_t cl = (socklen_t)sizeof(cli);
-      sock_t c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
-      if (c != INVALID_SOCKET) {
-        int rc;
-        noticef("[info] file connection from %s", inet_ntoa(cli.sin_addr));
-        (void)sock_set_block(c);
-        rc = serve_file_once(c);
-        sock_close(c);
-        return rc;
+  p = pkt + 5;
+
+  /* id */
+  n = 0;
+  while (p[n] && p[n] != '|') {
+    if (p[n] < '0' || p[n] > '9') return -1;
+    n++;
+  }
+  if (p[n] != '|' || n == 0 || n >= (int)sizeof(tmp)) return -1;
+  memcpy(tmp, p, (size_t)n);
+  tmp[n] = '\0';
+  {
+    unsigned long v = strtoul(tmp, NULL, 10);
+    if (v == 0 || v > 0xFFFFFFFFUL) return -1;
+    *id_out = (uint32_t)v;
+  }
+  p += n + 1;
+
+  /* ip (dotted quad) */
+  n = 0;
+  while (p[n] && p[n] != '|') {
+    if (!((p[n] >= '0' && p[n] <= '9') || p[n] == '.')) return -1;
+    n++;
+  }
+  if (p[n] != '|' || n == 0 || n >= (int)sizeof(tmp)) return -1;
+  memcpy(tmp, p, (size_t)n);
+  tmp[n] = '\0';
+  if (parse_ipv4(tmp, ip_be_out) != 0) return -1;
+  p += n + 1;
+
+  /* port (last field) */
+  n = 0;
+  while (p[n]) {
+    if (p[n] < '0' || p[n] > '9') return -1;
+    n++;
+  }
+  if (n == 0 || n >= (int)sizeof(tmp)) return -1;
+  memcpy(tmp, p, (size_t)n);
+  tmp[n] = '\0';
+  {
+    unsigned long v = strtoul(tmp, NULL, 10);
+    if (v < 1 || v > 65535) return -1;
+    *port_out = (uint16_t)v;
+  }
+  return 0;
+}
+
+static void revserve_enqueue(uint32_t id, struct in_addr dst,
+                             uint16_t port) {
+  int i;
+  int free_idx = -1;
+  for (i = 0; i < MAX_REVSERVE_REQS; i++) {
+    if (!g_revserve_reqs[i].used) {
+      if (free_idx < 0) free_idx = i;
+      continue;
+    }
+    if (g_revserve_reqs[i].id == id &&
+        g_revserve_reqs[i].dst.s_addr == dst.s_addr &&
+        g_revserve_reqs[i].port == port) {
+      return; /* duplicate (the fetcher re-sends while waiting) */
+    }
+  }
+  if (free_idx < 0) {
+    return; /* queue full: drop silently */
+  }
+  g_revserve_reqs[free_idx].used = 1;
+  g_revserve_reqs[free_idx].id = id;
+  g_revserve_reqs[free_idx].dst = dst;
+  g_revserve_reqs[free_idx].port = port;
+}
+
+static void revserve_reqs_clear(void) {
+  memset(g_revserve_reqs, 0, sizeof(g_revserve_reqs));
+}
+
+/* After a reverse serve, wait (bounded) for the fetcher to
+   close its side before closing ours, discarding anything
+   further it sends. Reason: the fetcher's FIN must reach a
+   socket the application still owns. On the INETD stack under
+   pix68k an inbound FIN that arrives for a connection the
+   application has ALREADY closed stops the driver's whole
+   protocol processing, exactly like an inbound SYN does
+   (measured 2026-11-30: the pushed transfer completed and
+   was ACKed, the fetcher's FIN got no answer, and ARP/ICMP/
+   UDP were dead from that moment). Receiving the FIN as an
+   EOF on the still-open socket - the same ordering the
+   download path has always had, where the sender's FIN is
+   consumed while the receiver still holds the socket - keeps
+   the close handshake on the safe side of the driver. The
+   final ACK of our own FIN still arrives after close(), but
+   plain ACKs are proven harmless by every download. */
+#define REVSERVE_EOF_WAIT_MS 5000
+
+static void revserve_drain_to_eof(sock_t s) {
+  uint8_t buf[256];
+  uint32_t deadline = now_ms() + REVSERVE_EOF_WAIT_MS;
+  (void)sock_set_nonblock(s);
+  while (!time_due(deadline, now_ms())) {
+    int n = (int)recv(s, (char *)buf, (int)sizeof(buf), 0);
+    if (n == 0) {
+      return; /* fetcher closed: EOF consumed on a live socket */
+    }
+    if (n > 0) {
+      continue; /* protocol violation (push is one-way): discard */
+    }
+    /* No data right now: brief busy pause, then retry. A hard
+       error (e.g. a reset) also lands here; the deadline bounds
+       the wait either way, and errno cannot be trusted to
+       distinguish the cases on the X68000 stack. */
+    {
+      uint32_t until = now_ms() + 5;
+      while (!time_due(until, now_ms())) {
+        /* spin */
       }
     }
-    waited += 200;
   }
-  noticef("[error] no receiver connected within %d seconds",
-          timeout_ms / 1000);
-  return -1;
 }
-#endif /* __human68k__ */
+
+/* Execute every queued reverse serve, in slot order. Called
+   from omni_core_poll() after the receive drain. The transfer
+   blocks while it runs, like a download does; that scope is
+   the same one documented for deferred downloads. */
+static void process_revserve_reqs(void) {
+  int i;
+  for (i = 0; i < MAX_REVSERVE_REQS; i++) {
+    revserve_req_t req;
+    offer_t *o;
+    sock_t s;
+    struct sockaddr_in addr;
+    if (!g_revserve_reqs[i].used) {
+      continue;
+    }
+    req = g_revserve_reqs[i];
+    g_revserve_reqs[i].used = 0;
+    o = offer_find_local(req.id);
+    if (!o) {
+      continue; /* not ours, or already served */
+    }
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) {
+      continue;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(req.port);
+    addr.sin_addr = req.dst;
+    noticef("[info] reverse-serving offer id=%u to %s:%u ...",
+            (unsigned)req.id, inet_ntoa(req.dst), (unsigned)req.port);
+    if (connect(s, (struct sockaddr *)&addr,
+                (socklen_t)sizeof(addr)) == SOCKET_ERROR) {
+      noticef("[error] reverse serve: connect failed");
+      sock_close(s);
+      continue; /* offer kept: a later OM2R may retry */
+    }
+    if (serve_send_stream(s, o) == 0) {
+      noticef("[info] reverse serve complete: %s", o->name);
+      o->used = 0; /* one successful serve consumes the offer */
+      /* Let the fetcher's FIN land on the still-open socket
+         before we close (see revserve_drain_to_eof). */
+      revserve_drain_to_eof(s);
+    } else {
+      noticef("[error] reverse serve failed: %s", o->name);
+    }
+    sock_close(s);
+  }
+}
 
 /* ---------------- deferred downloads ----------------
    omni_core_get_deferred() queues a download instead of running
@@ -1578,6 +1912,7 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   g_self_valid = 0;
   memset(g_hello_replies, 0, sizeof(g_hello_replies));
   deferred_gets_clear();
+  revserve_reqs_clear();
   g_poll_seq = 0;
   g_startup_resend_due_ms = 0;
   g_tcp_listen = INVALID_SOCKET;
@@ -1748,6 +2083,7 @@ void omni_core_shutdown(void) {
   /* Queued deferred downloads are dropped silently: the process
      is going away, and their completion callbacks never fire. */
   deferred_gets_clear();
+  revserve_reqs_clear();
   g_startup_resend_due_ms = 0;
   if (g_udp != INVALID_SOCKET) {
     sock_close(g_udp);
@@ -1870,6 +2206,26 @@ void omni_core_poll(void) {
       }
     }
 
+    /* Reverse-fetch request? Queue it; the serve itself runs
+       after the drain (process_revserve_reqs). Only a node
+       holding the id as a LOCAL offer queues it - every node
+       hears the broadcast, and a fetcher never holds the offer
+       locally, so our own requests coming back are ignored
+       here without needing a self filter (OM2R has no nick). */
+    {
+      uint32_t rid = 0;
+      uint32_t rip_be = 0;
+      uint16_t rport = 0;
+      if (parse_revserve_msg(buf, &rid, &rip_be, &rport) == 0) {
+        if (offer_find_local(rid)) {
+          struct in_addr dst;
+          dst.s_addr = rip_be;
+          revserve_enqueue(rid, dst, rport);
+        }
+        continue;
+      }
+    }
+
     /* Unknown packet: hand the raw text to on_chat with no nick,
        matching the console's historical behaviour. */
     if (g_cb.on_chat) {
@@ -1882,6 +2238,11 @@ void omni_core_poll(void) {
      delivered, so no completion report can overtake an earlier
      chat line that was queued behind its offer. */
   process_deferred_gets();
+
+  /* Queued reverse serves run after the drain too, for the
+     same reason (and after deferred downloads, so a node that
+     is both fetching and serving does the fetch first). */
+  process_revserve_reqs();
 
   /* Serve one TCP file request if present (non-X68000). */
   tcp_server_poll_and_serve();
@@ -1930,38 +2291,42 @@ int omni_core_send_offer(const char *path, uint32_t *out_id) {
   id = gen_xfer_id();
 
 #if defined(__human68k__)
-  /* X68000: start the TCP listener on an ephemeral port first,
-     broadcast the offer second, then wait (bounded) for the one
-     receiver. The listener does not exist outside this call. */
-  if (tcp_server_start(0) != 0) {
-    noticef("[error] could not start the file server");
+  /* X68000 offers are REVERSE-FETCH (tcp_port 0): this build
+     never creates a TCP listener, and send_offer returns at
+     once. Serving happens later, when a fetcher's OM2R makes
+     process_revserve_reqs() connect OUT to the fetcher and
+     push the file.
+
+     Why: on the Keisoku Giken INETD stack under pix68k, the
+     first inbound TCP SYN - to the listened port, and equally
+     to a CLOSED port with no listener at all - permanently
+     stops the driver's whole protocol processing (ARP, ICMP,
+     UDP and TCP, in and out), while applications are told
+     nothing (their sendto calls keep "succeeding" into the
+     dead stack). Proven 2026-11-30 with raw probes in GUI
+     mode: the application state is irrelevant (UDP pump loop,
+     blocking accept, blocking recvfrom and the old poll()
+     serve wait all wedge identically on the SYN), so no
+     accept-side pattern can ever let a handshake begin; the
+     only serving direction left is outbound. Evidence and
+     pcaps: docs/development.md (2026-11-30 entry). Real
+     X68000 hardware is untested; hfsnet guests take this same
+     path for uniformity (their outbound connections work
+     through the relay exactly like downloads do). */
+  if (offer_add_local(g_nick_wire, path, id, 0) != 0) {
+    noticef("[error] cannot open file: %s", path);
     return -1;
   }
   {
-    struct sockaddr_in bound;
-    socklen_t bl = (socklen_t)sizeof(bound);
-    uint16_t port = 0;
-    int rc;
-    offer_t *o;
-    if (getsockname(g_tcp_listen, (struct sockaddr *)&bound, &bl) == 0) {
-      port = ntohs(bound.sin_port);
-    }
-    if (offer_add_local(g_nick_wire, path, id, port) != 0) {
-      noticef("[error] cannot open file: %s", path);
-      tcp_server_stop();
-      return -1;
-    }
-    o = offer_find_local(id);
-    (void)udp_send_offer(g_udp, g_nick_wire, id, port, o->name, o->size);
-    noticef("[info] offering %s (%llu bytes), id=%u - waiting for one receiver (60 s)...",
-            o->name, (unsigned long long)o->size, (unsigned)id);
-    rc = x68k_wait_and_serve_once(60000);
-    tcp_server_stop();
-    if (rc == 0 && out_id) {
-      *out_id = id;
-    }
-    return rc;
+    offer_t *o = offer_find_local(id);
+    (void)udp_send_offer(g_udp, g_nick_wire, id, 0, o->name, o->size);
+    noticef("[info] offered file id=%u name=%s size=%llu bytes (reverse fetch)",
+            (unsigned)id, o->name, (unsigned long long)o->size);
   }
+  if (out_id) {
+    *out_id = id;
+  }
+  return 0;
 #else
   /* The standing TCP server was started at program startup. If it
      is not running, do not send an offer nobody can download. */

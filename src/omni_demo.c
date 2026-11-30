@@ -256,7 +256,10 @@ static void dw_chat(void *ud, const char *from_ip, const char *nick,
          the pair only reads in order on the responder if the
          chat is already on the wire when the offer arrives
          (the responder's deferred download covers the rest -
-         see dw_offer). */
+         see dw_offer). send_offer itself returns at once on
+         every platform now (on X68000 the offer is reverse-
+         fetch and the serve happens later, from the poll
+         loop, when the responder's OM2R arrives). */
       if (demo_say(d, d->line5) == 0) {
         if (omni_core_send_offer(DEMO_FILE_NAME, NULL) < 0) {
           demo_fail(d, "file offer failed");

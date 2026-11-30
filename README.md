@@ -57,9 +57,13 @@ Interactive commands:
   /get <id>            download an offered file (saved as recv_<name>,
                        never overwriting an existing file)
 ```
-On X68000, /send serves one receiver: the TCP listener starts first,
-the offer is broadcast second, and the wait for a receiver is bounded
-(60 seconds, using poll()).
+On X68000, /send serves one receiver without opening a TCP listener:
+the offer is broadcast with port 0, and when a receiver downloads,
+it asks the X68000 to connect out to it instead (reverse-fetch);
+the file is then pushed over that outbound connection. Because the
+receiver must be able to accept a connection, file transfer between
+two X68000 machines is not possible; transfers between X68000 and
+Windows / macOS / Ubuntu work in both directions.
 
 Your own messages are echoed locally exactly once; packets that
 originate from your own machine under your own nickname are ignored
@@ -126,9 +130,10 @@ Notes (X68000)
 - Keyboard input is non-blocking (IOCS _B_KEYSNS/_B_KEYINP), so incoming messages
   are displayed while you type; your partially typed line is redrawn afterwards.
   (Runtime verification on X68000 is still pending; see docs/development.md.)
-- The current elf2x68k libsocket does provide poll(): /send uses it to wait
-  for a receiver on the listen socket. On POSIX the main loop also waits
-  with poll() (stdin + UDP + TCP listen).
+- The current elf2x68k libsocket does provide poll(); on X68000 /send
+  no longer waits on a listen socket (see the reverse-fetch note
+  above). On POSIX the main loop waits with poll() (stdin + UDP +
+  TCP listen).
 - Sleeping uses IOCS _ONTIME via TRAP #15 to obtain a 1/100-second tick, then busy-waits.
 
 Documentation

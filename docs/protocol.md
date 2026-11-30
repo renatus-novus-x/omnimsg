@@ -165,6 +165,41 @@ UDP offer:
 OM2O|<nick>|<id>|<tcp_port>|<name>|<size>
 ```
 
+A `tcp_port` of 0 marks a **reverse-fetch offer**: the
+offering node cannot accept TCP connections, so the pull
+model is inverted for that offer. This is how X68000
+(Human68k) builds offer files - on the Keisoku Giken INETD
+stack an inbound TCP SYN permanently stops the driver's
+networking (measured on pix68k; see docs/development.md,
+2026-11-30), so the X68000 never listens at all.
+
+To fetch a reverse-fetch offer, the fetcher opens a
+temporary TCP listener (ephemeral port) and broadcasts a
+reverse-fetch request:
+
+```
+OM2R|<id>|<ip>|<tcp_port>
+```
+
+`<ip>`/`<tcp_port>` are the address the server should
+connect to - the fetcher's own address on the route toward
+the server, stated explicitly because a relay (hfsnet) can
+present a different packet source address than the
+fetcher's real one. The request is broadcast like the other
+UDP packets and re-sent every few seconds while the fetcher
+waits (bounded); only the node holding `<id>` as a local
+offer acts on it. The server then connects OUT to the
+fetcher and pushes the same OM2D stream a pull download
+would have produced, without an OM2G request first; it
+waits for the fetcher to close before closing its own side
+(the sender's FIN must be consumed while the receiver still
+holds the socket - the ordering the pull path has always
+had). One successful reverse serve consumes the offer, as
+X68000 offers have always been one-shot. A fetcher that
+cannot accept connections itself (an X68000) cannot fetch a
+port-0 offer, so X68000-to-X68000 transfer is not possible
+with this mechanism; desktop fetchers are unaffected.
+
 TCP get request (8 bytes):
 
 | Offset | Size | Contents |
@@ -190,8 +225,9 @@ Implementation rules (see docs/development.md for status):
   never overwritten by a received one.
 - The TCP listener is always ready before an offer is sent: on
   Windows/macOS/Ubuntu it starts at program startup (if it cannot
-  start, /send refuses to offer); on X68000 /send creates the listener
-  first and broadcasts the offer second.
+  start, /send refuses to offer). X68000 offers are the exception:
+  they carry tcp_port 0 (reverse fetch, above) and no listener is
+  ever created.
 - Zero-byte files are valid offers and transfer successfully.
 - The receiver compares the TCP response size with the offered size
   and rejects mismatches.
