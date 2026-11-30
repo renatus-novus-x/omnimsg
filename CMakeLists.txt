@@ -45,13 +45,23 @@ endif()
 # Built only when FLTK is available; the console always builds.
 option(OMNI_GUI "Build the FLTK GUI frontend" ON)
 if (OMNI_GUI)
-  find_package(FLTK QUIET)
+  # Use FLTK's exported target for static builds so its platform libraries
+  # are propagated to the GUI. Fall back to CMake's module for older installs.
+  find_package(FLTK QUIET CONFIG)
+  if(TARGET fltk::fltk)
+    set(omni_fltk_libraries fltk::fltk)
+  elseif(TARGET fltk)
+    set(omni_fltk_libraries fltk)
+  else()
+    find_package(FLTK QUIET MODULE)
+    set(omni_fltk_libraries ${FLTK_LIBRARIES})
+  endif()
   if (FLTK_FOUND)
     add_executable(omnimsg-gui WIN32
       src/gui_fltk.cpp
       src/omni_demo.c
     )
-    target_link_libraries(omnimsg-gui omni_core ${FLTK_LIBRARIES})
+    target_link_libraries(omnimsg-gui omni_core ${omni_fltk_libraries})
     target_include_directories(omnimsg-gui PRIVATE ${FLTK_INCLUDE_DIR})
     if (WIN32)
       target_link_libraries(omnimsg-gui ws2_32 iphlpapi comctl32)
