@@ -1442,3 +1442,1025 @@ relay only forwarded 255.255.255.255.
   As usual on this rig, chat lines appear three times
   (same-host relay duplication, a scaffolding artifact).
 
+## 2026-11-30: download fix (recv batch discard) + demo mode
+
+### X68000 download failure: root cause and fix
+
+The file leg Windows -> pix68k guest (INETD.X 1.20) failed for
+weeks at the same spot: the /get client received the 18-byte
+OM2D header, then "name recv failed". A raw libsocket probe
+(recvtest.x, same request/response) isolated it:
+
+- One recv() into a 512-byte buffer returned the complete
+  86-byte response at once.
+- The header/name/data read pattern (18, then 7, then 61)
+  received the header, then 0 bytes: on this stack a recv()
+  returns at most the input batch that is currently buffered
+  and DISCARDS any bytes beyond the requested length, so the
+  small exact-size reads threw away the rest of the response.
+
+Fix: download_file() on __human68k__ now reads through a
+staging buffer (2 KB stage in omni_core.c; every read is served
+from the stage, refilled with big recv() calls). The desktop
+path is unchanged. Verified end to end on pix68k over the real
+LAN: Windows console offered leg.txt (61 bytes), the guest's
+/get completed ("61 / 61 bytes", "download complete") and the
+written-back recv_leg.txt matched byte for byte (MD5
+bf473230205aa7fbda9c53c050966ee7). Two earlier speculative
+fixes (forcing blocking mode after connect; a poll-and-retry
+sock_recv_all) were based on a wrong "segments arrive late"
+theory and were reverted; only the staging reader remains.
+
+Related environment note (parallel INETD investigation,
+2026-11-29): in pix68k CI mode INETD's input threads never run,
+so receive-path tests must run in a GUI-context guest; and a
+SYN arriving while poll() probes a listen socket wedges the
+following accept() permanently - never poll() a listen socket
+on this stack. The guest-as-server direction stays out of the
+demo for that reason.
+
+### Demo mode (src/omni_demo.c/h)
+
+Shared driver used by both GUIs; it wraps the frontend's core
+callbacks (everything is forwarded first) and is ticked from
+the frontend pump after omni_core_poll(). Activation: FLTK
+--demo flag; SX checks for a file named DEMO at startup. Roles
+need no flags: when a peer appears, the smaller (IP, then
+nick) initiates. Own IP comes from a new net_compat helper,
+sock_local_ip_toward() (UDP connect + getsockname probe on
+desktop; TI get_iface_list walk on X68000, where getsockname
+does not report unbound addresses under INETD). The fixed
+Japanese script (7 lines + one file offer of demo-hello.txt)
+is stored as Shift_JIS byte arrays and converted to the local
+encoding at init. Each waiting state times out after 20 s and
+ends the demo with a status-line note.
+
+### Windows GUI cross build
+
+The CMake FLTK detection does not find the build-tree FLTK
+(fltk-build-win) under the MinGW toolchain file (the bundled
+FindFLTK module fails and config mode leaves FLTK_LIBRARIES
+empty), so the Windows GUI binary for the demo run was built
+directly: gui_fltk.cpp with the MinGW g++, omni_core.c and
+omni_demo.c with the MinGW gcc, linked statically against
+fltk-build-win's libfltk.a (-mwindows -static). The console
+binary builds through CMake as before.
+
+### Demo driver echoes its own lines (2026-11-30)
+
+The frontends echo a manual send into the log themselves, but
+demo-sent lines bypassed the frontend send path (the driver
+calls omni_core_send_chat() directly), so the sending side's
+log never showed its own script lines. demo_say() now invokes
+the wrapped real on_chat callback once after each successful
+send, with omni_core_my_nick() and the own address toward the
+peer recorded at peer selection (127.0.0.1 when unknown), so
+the line lands in the log in order, indistinguishable from a
+manual send. This includes the "I will send a file" line that
+accompanies the offer; the driver's own offer itself is not
+echoed (no on_offer synthesis). The receive path is unchanged.
+
+Verified by builds only (no run): host tests all pass; Ubuntu
+console + FLTK GUI, Windows GUI (MinGW cross, manual recipe),
+and the SX build all compile. omnimsg-sx.x refreshed in
+your_files (107,016 B, md5 49a38dce5c1278ea2d1b70462982266f);
+omnimsg.x is byte-identical to before (the console does not
+link the demo driver) and was not touched. A live demo run
+with the echo is still unverified.
+
+### Self-reception filter and core-owned echo (2026-11-30)
+
+Two related changes in the core, following the IP Messenger
+comparison (2026-11-30). IP Messenger writes a sent message to
+its log at send time and dedupes reception by packet number,
+but has no self filter on the chat path at all; omnimsg has no
+packet numbers, and every duplicate observed in practice was
+self-originated, so the fix is scoped to self traffic:
+
+- omni_core_poll() now drops OM0/OM1/OM2O packets that
+  originate from this node itself, before peer_touch / on_chat
+  / offer registration (new is_self_packet() predicate). Both
+  conditions are required: the source address is one of this
+  machine's own interface addresses (sock_is_local_ip(), the
+  full set, not one primary address - IP Messenger's
+  CheckSelfAlias keys on a single gateway-interface address
+  and never fires on a gateway-less LAN), AND the nick is
+  byte-identical to ours, compared in the wire encoding so
+  conversion cannot conflate distinct nicks. Address-only
+  would eat relay-rig peers presented under the host's own
+  address; nick-only would eat a different machine that chose
+  the same nick. The unknown-packet path is unfiltered.
+- The send echo is now owned by the core: omni_core_
+  send_chat() fires on_chat exactly once on success, with our
+  primary local address toward the first broadcast
+  destination (127.0.0.1 fallback) and our nick. The three
+  private echoes were removed (gui_fltk.cpp do_send, gui_sx.c
+  input handler, omni_demo.c demo_say - the demo driver's own
+  lines now arrive through its wrapped dw_chat, whose state
+  machine already gates every reaction on the sender address
+  being the demo peer's, so the echo, which carries our own
+  address, is displayed but never reacted to; verified by
+  reading dw_chat, no guard change was needed). Visible
+  change: the console frontend shows its own lines in the
+  transcript for the first time ("[ip] nick: text", prompt
+  redrawn by the echo; handle_line prints a bare prompt only
+  when a send fails). The --send one-shot path prints the
+  same single echo line before exiting.
+- Accepted limitation (user decision, 2026-11-30): two
+  instances on one machine with the SAME nick classify each
+  other as self and are mutually invisible. Distinct --nick
+  values make them ordinary peers via the (IP, nick) peer
+  key. Documented in docs/protocol.md and README.md.
+
+Verified: new tests/test_self_filter.c pins the predicate's
+truth table (loopback vs TEST-NET-3 x own/other nick; the
+probe is connect()+getsockname() and sends nothing, so it
+runs in the sandbox); the send echo itself is not host-tested
+because it only fires after a successful sendto(), which the
+sandbox forbids (EPERM). All host tests pass (test_serialize,
+test_sjis, test_broadcast, test_presence, test_self_filter,
+test_filetransfer). Builds pass: Ubuntu console + FLTK GUI,
+Windows console (CMake/MinGW) and GUI (manual MinGW recipe,
+1,695,513 B, md5 db81d5809ed4bd619558ff922d12c286), X68000
+console (106,312 B) and SX (108,042 B). Loose your_files
+binaries refreshed: omnimsg.x md5
+87c0f8124014ab7b72b350dcc4793e01, omnimsg-sx.x md5
+282e9c1c4b1c373797afcfe972b3d1eb. The Windows GUI binary was
+NOT deployed to the Windows PC (a separate pix68k test track
+is using those machines).
+
+Live check (Mac, same day): the console was built from these
+sources into a scratch directory (~/omnimsg-selfcheck on the
+Mac, nothing staged or overwritten) and run on scratch port
+24299 as nick "SelfCheck". A line typed into it appeared
+exactly once, as "[192.168.11.8] SelfCheck: echo-check-line"
+- the core echo, carrying the primary local address toward
+the broadcast destination, not the 127.0.0.1 fallback. Of two
+crafted OM1 packets sent to it from 127.0.0.1, the one with a
+different nick was displayed ("[127.0.0.1] OtherNick:
+CONTROL-PACKET-MUST-APPEAR") and the one with its own nick
+was silently dropped, as was a crafted OM0 with its own nick.
+So the filter's local-address leg and the exactly-once echo
+are verified live on a real host; the remote-address leg of
+the predicate is covered by the unit test only. The scratch
+instance was stopped afterwards; run.log remains in the
+scratch directory as the record.
+
+### Deferred get: chat-before-report ordering (2026-11-30)
+
+The demo dry run for the re-take (new builds staged, both
+logs complete and duplicate-free) showed one inversion on
+the SX side: the responder's "I received the file" (line 6)
+was displayed BEFORE the initiator's "I will send a file"
+(line 5). Two orderings compounded:
+
+- Initiator side: the driver sent the offer packet first
+  and line 5 second (in DEMO_INIT_WAIT4, send_offer preceded
+  demo_say), so on the wire the offer genuinely came first.
+  On X68000 send_offer additionally blocks serving the one
+  receiver, so the line could not even be sent until the
+  transfer was over.
+- Responder side: dw_offer ran the download inline, inside
+  omni_core_poll()'s receive drain. The download (fast, but
+  nonzero) starved the drain: line 5, already queued behind
+  the offer in the socket, was only delivered afterwards -
+  while the receipt line is sent (and echoed) the moment the
+  download ends.
+
+Fix, in three parts:
+
+- The driver now sends line 5 BEFORE the offer
+  (demo_say, then omni_core_send_offer).
+- New core API: omni_core_get_deferred(id) queues a download
+  instead of running it. A queued request becomes due only
+  when it was queued in an earlier poll cycle than the
+  current one AND is at least 200 ms old
+  (DEFERRED_GET_GRACE_MS), and then runs at the end of that
+  poll's receive drain, in queue order (ring of 4, keyed by
+  (host, id), re-looked-up at execution). The cycle condition
+  alone would not bound the reordering window - frontends
+  pump poll() at very different rates (FLTK every 50 ms, the
+  console in a tight loop) - so the grace period makes the
+  covered window explicit and pump-rate independent. The
+  entry is popped before its download starts, so callbacks
+  fired during the transfer see a consistent queue and may
+  queue further requests (which then wait for a later cycle;
+  no recursion into poll). Completion is reported through
+  the new omni_callbacks.on_download_complete callback
+  (id + result); the immediate omni_core_get() does not fire
+  it - its caller has the return value - and its behaviour
+  (console /get, FLTK and SX get buttons) is unchanged.
+- The demo driver migrated: dw_offer queues the deferred
+  get (new state DEMO_RESP_WAIT_GET) and the receipt line is
+  sent from dw_download_complete, i.e. after the drain that
+  delivered everything sent before the offer. Its state
+  machine needed no other change.
+
+Scope boundary: this reorders the START of a download only.
+The transfer itself is still the blocking download_file();
+packets arriving DURING a download still wait for it to
+finish. A non-blocking transfer state machine remains
+future work. No wire change: docs/protocol.md is untouched.
+
+IP Messenger comparison (per the design-decision rule in
+AGENTS.md; sources: github.com/shirouzu/ipmsg, src/):
+an incoming message is logged and displayed at receive
+time (TMainWin::MsgSendMsg in mainwinmsg.cpp ->
+RecvDlgOpen -> TRecvDlg::Init's WriteRecvMsg), the file
+attachment is only registered, and the download starts
+later from the dialog (ConnectRecvFile -> TcpEvent ->
+StartRecvFile in recvdlg.cpp), which sends the request and
+hands the transfer to a worker thread (RecvFileThread,
+_beginthreadex) that posts WM_TCPEVENT back on completion.
+Its message thread therefore never blocks on a transfer at
+all. omnimsg matches the shape - offer registered and shown
+first, transfer out of the receive path, completion
+delivered back through the event/callback flow - but
+deliberately differs where the platforms force it: the
+single-threaded design (X68000) cannot run the transfer
+concurrently, so only its start is deferred; and IPMsg
+needs no grace period (its queue is the OS message queue
+and downloads are user-initiated), while the automatic
+demo download plus polled frontends at different rates
+make the explicit cycle + 200 ms rule necessary here.
+
+Verified: new tests/test_deferred_get.c pins the queue's
+due conditions (same cycle never due, grace, FIFO, a
+not-due head blocks the tail, capacity/wraparound) in the
+test_self_filter style; all host tests pass (7 suites).
+Builds pass: Ubuntu console + FLTK GUI, Windows console
+(CMake/MinGW, 299,822 B, md5 47b1ccab21d560080c677cf49c298fa7)
+and GUI (manual MinGW recipe, 1,696,905 B, md5
+b7e1380892222e9de9550fb435be0902; warnings only inside
+FLTK's own headers), X68000 console and SX (warnings only
+in the SX kit headers / the build script's pad assembly).
+
+Live check (Mac, same day): a scratch harness
+(~/omnimsg-defercheck on the Mac; not part of the repo)
+used the core exactly as the demo responder does -
+on_offer -> omni_core_get_deferred, report printed from
+on_download_complete - against a scripted Python fake peer
+on loopback, port 24298. Scenario A reproduced the dry-run
+wire shape (offer first, chat ~100 ms later): the log shows
+offer, get_deferred queued, CHAT-LINE-A displayed, then the
+download notices and download_complete. Scenario B (chat
+first, then offer) shows the same chat-before-report order.
+Both received files are byte-identical to what the peer
+served (md5 e1c5f521c1fbed6c81b019def3fffd8c and
+2005f0ac8658dde8686b91e0644f7a7b, matching the peer's
+expected files). run.log remains in the scratch directory.
+
+Loose your_files binaries refreshed: omnimsg.x 106,862 B,
+md5 fa148691b569005a62fdb4c78909d2bf; omnimsg-sx.x
+108,798 B, md5 0912d2534ca56e77092fe8b0cdda7f3c. The
+Windows GUI binary was NOT deployed and the demo HD image
+was NOT rebuilt; the video re-take re-stages from these
+binaries.
+
+### INETD serve wait: blocking accept experiment (2026-11-30)
+
+Question: can an X68000 guest on the TCPPACK INETD stack serve
+a file under pix68k GUI mode if the serve wait is the
+vendor-pattern single blocking accept() instead of the current
+60 s poll() on the listen socket? (The poll() build's failure
+in GUI mode is recorded in the 2026-11-30 srvtest: from the
+moment the wait began the guest never transmitted again.)
+
+Method: a build-time variant, -DOMNI_X68K_BLOCKING_ACCEPT,
+replaces the poll() wait in x68k_wait_and_serve_once() with one
+plain blocking accept() (default build unchanged; the rebuilt
+default omnimsg.x / omnimsg-sx.x are byte-identical to the
+previous builds, md5 fa148691b569005a62fdb4c78909d2bf /
+0912d2534ca56e77092fe8b0cdda7f3c). A scratch harness
+(srvharness.c, not part of the repo) links the real core,
+offers an 8192-byte PAYLOAD.TXT 20 s after start, and logs to
+the console and HLOG.TXT on the guest (192.168.11.22, pix68k
+GUI mode on the Mac, pcap on en0); the Windows PC
+(192.168.11.15) probes and downloads. Two runs; artefacts in
+~/workspace/omnivid-work/inetd-block/ (block1-wire.pcap,
+block2-wire.pcap, harness22-after{1,2}.hdf, RESULTS.md).
+
+Result: the variant FAILS as a fix, but it fails differently
+from poll(), and the difference is informative.
+
+- Liveness during an idle block: PASS (both runs). While the
+  app sat in blocking accept() with only ARP/ICMP arriving,
+  the guest answered everything: run 1 ping rounds at block
+  age ~3.8 and ~4.4 min went 4/4 and 4/4 (the second after
+  arp -d on the PC, so ARP itself was answered during the
+  block); run 2 went 4/4 (offer+12 s) and 2/2 (offer+35 s).
+  Under poll() the guest answered nothing at all from the
+  start of the wait. So INETD's input threads DO run while
+  the application is blocked inside a TI call in GUI mode;
+  the poll() loop itself is what suppresses them.
+- Transfer: FAIL (both runs). The PC's SYN (x4 retransmits)
+  got no SYN-ACK and no RST; the guest never even sent an
+  ARP request for the peer, i.e. TCP input processing never
+  acted on the SYN. The connect timed out.
+- Liveness after: FAIL. From ~5 s after the first SYN, ALL
+  input processing was dead - ARP requests unanswered for
+  the remaining minutes of both runs - and it never
+  recovered while the app stayed in accept() (run 2's final
+  frame dump and HLOG.TXT show the harness still waiting in
+  accept ~3.5 min after the SYN).
+
+Attribution: run 2 is the clean discriminator. No UDP
+datagram was sent to the guest before the download (presence
+and chat were deliberately withheld), yet the first SYN
+alone killed input processing. Run 1 (where a UDP chat probe
+preceded the SYN by 3 s) is consistent with the same cause.
+So the poison is the TCP SYN arriving while the application
+is blocked in the driver's accept: INETD's TCP input path
+cannot complete a handshake into a listening socket whose
+owner is blocked in _TI_accept under pix68k GUI mode, and
+attempting it wedges the driver's whole input path.
+
+Consequences: no change to the shipping serve path. The
+poll() wait remains the default; it cannot serve on
+INETD/pix68k either, but the blocking variant is not better
+where it matters and could additionally block a frontend
+indefinitely. The OMNI_X68K_BLOCKING_ACCEPT switch stays in
+the tree, default off, so the experiment is reproducible.
+Working serve paths remain: hfsnet (its stack runs
+host-side), and the guest as downloader on INETD. Real
+X68000 hardware is still untested - the vendor stack served
+on real machines for years, so this verdict is scoped to
+pix68k GUI mode + INETD 1.20. Verified after the change:
+all 7 host test suites pass; Ubuntu console + FLTK GUI,
+Windows console (CMake/MinGW) and GUI (manual MinGW recipe)
+build; X68000 console + SX build (byte-identical outputs,
+see above). No commit/push.
+
+### send_offer return value: false "[error] offer failed" fixed (2026-11-30)
+
+Found during the ix68k + hfsnet video verification: after a
+completely successful serve, the SX frontend sometimes ended
+with "[error] offer failed" (the FLTK frontend has the same
+pattern). Host-side logs proved the transfer itself had fully
+succeeded (ACCEPT, OM2G/OM2D exchange, all bytes, clean close,
+matching hashes on both sides).
+
+Cause: omni_core_send_offer() overloaded its int return value
+- it returned (int)id on success and -1 on failure.
+gen_xfer_id() mixes time and rand() over the full uint32_t
+range, so about half of all ids have the top bit set; cast to
+int, such an id reads as a negative number, and the frontends'
+"< 0 means failure" test misreported success as failure.
+Affected takes showed ids in the 3.9-billion range; clean
+takes had ids 653,236,xxx and 485,285,415 (both < 2^31). The
+console frontend discards the return value, so it never showed
+the symptom.
+
+Fix: the two meanings are separated, following the
+get_file_size_bytes() pattern in the same file. The API is now
+int omni_core_send_offer(const char *path, uint32_t *out_id):
+0 on success, -1 on failure, and on success the new offer's id
+is stored in *out_id when non-NULL. The wire format is
+unchanged - offer ids remain full uint32_t (OM2O carries u32
+BE); the id space is not masked. All four call sites updated
+(gui_sx.c, gui_fltk.cpp, omnimsg.c, omni_demo.c); none of them
+had used the returned id, so each passes NULL and keeps its
+existing status logic, which is now correct.
+
+Verification: all 7 host test suites pass. Builds: Ubuntu
+console + FLTK GUI (CMake), Windows console (CMake/MinGW) and
+GUI (manual MinGW recipe, 1,683,892 B), X68000 console and SX
+- no new warnings (the SX build keeps its pre-existing kit
+header and format-truncation warnings in untouched code).
+Behavioural check on the Mac (scratch harness linking the
+core, standing-server model): the very first send_offer call
+generated id=3920905989 (0xe9b44705, top bit set) and returned
+rc=0 with out_id=3920905989, matching the "[info] offered file
+id=3920905989 ..." notice exactly; no "[error] offer failed".
+Under the old API that call would have returned -374061307.
+Refreshed your_files binaries: omnimsg.x 106,874 B
+(md5 6e56dc56037f670af75d6c0cb6910ee0), omnimsg-sx.x
+108,810 B (md5 6068475f145665f6573a0137040d4e2f). No
+commit/push.
+
+### Member list shows the local user (2026-11-30)
+
+Members now includes this node itself. Since the
+self-reception unification the core dropped own packets
+entirely, so self never became a peer and the member list
+showed only remote users. User decision (2026-11-30): show
+self, as IP Messenger does.
+
+IP Messenger comparison (from its public sources): IP
+Messenger's member list DOES show the local user. Its
+receive path has no self-skip: CheckSelfAlias drops only
+alias copies (own identity arriving from a non-primary own
+address), while own presence from the primary address is
+registered via AddHost - the client even answers its own
+BR_ENTRY with an ANSENTRY, refreshing the self entry. The
+mechanism is loopback-dependent, though: if the stack never
+returns the own broadcast, self never appears, and the entry
+is subject to the same (manual-refresh) staleness handling
+as any other.
+
+omnimsg matches the visible behaviour and differs in
+mechanism: the core registers its own entry LOCALLY during
+omni_core_init() (self_register() in omni_core.c), so the
+display is identical on every platform regardless of
+broadcast loopback. Design points:
+
+- The entry lives outside g_peers[] (new g_self_peer):
+  peer_touch and the 135 s expiry sweep never touch it, so
+  it cannot flap, be refreshed by packets, or expire. The
+  self packet filter is unchanged - own packets are still
+  dropped, so there is no double registration.
+- omni_core_peer_count()/omni_core_peer_at() present it as
+  index 0, ahead of the remote peers. omni_peer_info gained
+  an is_self field so frontends can mark it.
+- Address: the primary local address toward the first
+  broadcast destination (the same address the send echo
+  reports), falling back to the first local interface
+  address (new sock_first_local_ip() in net_compat.h), and
+  to 0.0.0.0 when neither can be determined. On X68000
+  under INETD.X both probes report 0, so the entry shows
+  0.0.0.0 there and frontends render a bare "(self)"
+  without an address. (Unverified on real X68000 hardware,
+  like the rest of the INETD behaviour.)
+- No on_peers_changed is fired for the registration: it
+  happens inside omni_core_init(), before the frontend's
+  UI exists (the FLTK window is created after init), and
+  every frontend renders the member list once after init.
+- Demo safety: omni_demo's peer choice now skips the entry
+  via is_self in addition to the existing local-address
+  skip (the address test alone cannot recognise the entry
+  when its address is 0.0.0.0). Role selection and state
+  advancement are otherwise untouched and still keyed to
+  the real peer.
+- Frontends: FLTK renders "nick (ip) (self)" ("nick
+  (self)" when the address is 0.0.0.0). SX draws nicks
+  only, as for every member, so the self entry appears as
+  its nick line unchanged. The console gained a /members
+  command (it had no member listing before) with the same
+  "(self)" marking.
+
+No wire change: docs/protocol.md is untouched.
+
+Verification: new host suite tests/test_self_entry.c
+(self present after registration, remote peer follows
+unmarked, expiry sweep removes the remote but never self)
+plus all 7 existing suites pass. Builds, no new warnings:
+Ubuntu console + FLTK GUI (CMake); Windows console
+(CMake/MinGW) and GUI (manual MinGW recipe, 1,690,036 B,
+md5 db37fb354f084f9ef51a3e527ed13a73); X68000 console
+(106,932 B) and SX (108,586 B) - the SX build keeps its
+pre-existing kit-header and gui_sx.c format-truncation
+warnings in untouched code. Live check on the Mac
+(scratch dir ~/omnimsg-selfcheck, console build): a single
+instance (--nick SelfCheck, --broadcast 127.0.0.1) lists
+"SelfCheck (127.0.0.1) (self)"; two instances on one port
+(--nick Alpha / Beta, subnet broadcast) each list
+themselves first with the Mac's LAN address
+("Alpha (192.168.11.8) (self)", "Beta (192.168.11.8)
+(self)") plus the other instance as a normal peer.
+Refreshed your_files binaries: omnimsg.x 106,932 B
+(md5 c42e216bb484b4521ab6e177afe5cc40), omnimsg-sx.x
+108,586 B (md5 4db143ebfaea79e577573f761f31d11b). No
+commit/push.
+
+## 2026-11-30: INETD guest-as-server fixed by reverse-fetch offers
+
+The X68000-as-server direction on pix68k + Keisoku Giken
+INETD (inetd.x 1.20, elf2x68k libsocket) never worked: with
+the shipping serve wait the guest went permanently silent
+(srvtest-gui), and a plain blocking accept() wedged the same
+way on the first SYN (inetd-block). This entry records the
+root-cause probes, the falsified first hypothesis, and the
+fix that replaces inbound serving on the X68000 build.
+
+### Mechanism, as proven (pix68k GUI mode only; CI mode is
+### invalid for receive tests - the input thread never runs)
+
+Raw-probe runs (guest = srvprobe/srvprobe2/srvprobe3 on a
+20 MB HD image, Windows orchestrator + en0 pcap;
+artifacts in ~/workspace/omnivid-work/inetd-fix/):
+
+1. Baseline is healthy: ARP, ICMP, UDP both ways and
+   outbound TCP (guest as downloader) all work indefinitely.
+2. The first inbound TCP SYN stops ALL of INETD's protocol
+   processing permanently - no SYN-ACK, no RST, no ARP
+   replies, no ICMP, no UDP delivery; outbound datagrams are
+   swallowed (sendto keeps returning success, nothing reaches
+   the wire). The application is told nothing: if it cycles
+   through short driver calls it runs on happily for minutes
+   (probe3 logged all 90 s of ticks as "sent"); if it is
+   parked in a blocking receive, that call never returns.
+3. The trigger does not depend on the application state or
+   on a listener existing. Identical wedges were measured
+   with the app (a) in a UDP pump loop that never calls
+   accept (probe run 1 redo), (b) in a blocking accept
+   (inetd-block runs 1-2), (c) in a blocking UDP recvfrom
+   (probe run 2 / E4), (d) in the old 60 s poll() serve wait
+   (srvtest-gui) - and (e) with NO listener at all: a single
+   SYN to CLOSED port 9999, where the only correct answer is
+   a RST, killed the stack the same way (probe3 / E1;
+   baseline ping 4/4 and UDP echo OK immediately before,
+   ping 0/4 and no echo after; the pcap shows the guest's
+   last frame 0.3 s before the SYN and unanswered ARPs
+   forever after).
+
+So the handshake can never even begin, and NO accept-side
+pattern (poll, blocking accept, non-blocking accept,
+staying out of accept while a listener exists) can fix
+guest-as-server: the SYN itself is the poison. The first
+hypothesis of this investigation - keep the app out of
+_TI_accept and the handshake would complete into the
+backlog on its own - is falsified by (a)/(e): there is no
+listener state in which an inbound SYN is survivable.
+(~/workspace/omnivid-work/inetd-fix/PATCH-PLAN.md is
+superseded; HYPOTHESIS.md kept for the record.)
+
+A second, related landmine was found while verifying the
+fix (below): after a successful OUTBOUND push transfer, the
+fetcher's FIN arrived for a connection the guest had
+already close()d - and wedged the stack identically (the
+pcap shows the final data segment + guest FIN at one
+instant, the peer's ACK, then the peer's FIN retransmitted
+unanswered and ARP dead). Inbound segments that need a
+connection-state transition for a block the application no
+longer owns are the common shape of both failures; plain
+ACKs to a closing block are harmless (every download ends
+that way and the guest survives).
+
+### The fix: reverse-fetch offers (wire change, protocol.md)
+
+The X68000 build never listens, so it never needs an
+inbound SYN:
+
+- omni_core_send_offer() on __human68k__ registers the
+  offer with tcp_port 0 and broadcasts it; it returns at
+  once (previously it blocked up to 60 s in the serve wait;
+  x68k_wait_and_serve_once and the OMNI_X68K_BLOCKING_ACCEPT
+  experiment are deleted). Port 0 in OM2O now means
+  "reverse-fetch offer" (the parser accepts 0; it rejected
+  it before).
+- A fetcher of a port-0 offer opens a temporary listener on
+  an ephemeral port and broadcasts a new UDP packet
+  OM2R|<id>|<ip>|<tcp_port>, re-sent every 5 s during a
+  bounded 30 s wait. The connect-back address travels inside
+  the packet (the fetcher's own address toward the server),
+  so a relay that rewrites packet source addresses (hfsnet)
+  cannot break the data path. The receive half of a download
+  is shared with the pull path (receive_stream), so all
+  checks (OM2D id/size match, .prt staging, never-overwrite
+  naming) apply unchanged.
+- The server core queues OM2R requests during the receive
+  drain and executes them after it (same display-order
+  discipline as deferred downloads): connect OUT to the
+  fetcher, push the same OM2D stream serve_file_once sends
+  after an OM2G (shared serve_send_stream), then WAIT for
+  the fetcher to close before closing (revserve_drain_to_eof,
+  5 s cap) so the fetcher's FIN is consumed as an EOF on a
+  socket the application still owns - the ordering the
+  download path has always had. One successful reverse serve
+  consumes the offer (X68000 offers stay one-shot, as they
+  were under the serve wait); a failed connect keeps it, so
+  a re-sent OM2R retries.
+- Desktop builds are unchanged as servers (standing listener
+  + pull). An X68000 cannot FETCH a port-0 offer either (it
+  would have to accept the push), so X68000-to-X68000 file
+  transfer over INETD is not possible in either direction;
+  over hfsnet the same reverse path is used for uniformity
+  (outbound connections through the relay work exactly like
+  downloads do). This limitation is stated in protocol.md.
+
+Design comparison (repo rule): IP Messenger's sender
+registers the attachment in its message and waits for the
+receiver to connect inbound; its main window takes the
+connection through a window-message accept event
+(TcpEvent/FD_ACCEPT), so its message loop never blocks in
+accept(), and the transfer itself runs on a worker thread.
+omnimsg keeps that direction everywhere the platform
+allows it (all desktop stacks). The reverse direction is a
+deviation forced by the measured INETD behaviour above,
+scoped to offers from Human68k builds (port 0); it is not a
+preference for push over pull.
+
+### Verification (all 2026-11-30, pix68k GUI mode + INETD)
+
+- Harness level (srvharness2 = the production core +
+  auto-offer of an 8192-byte pattern file; Windows python
+  orchestrator winorch4.py doing the reverse fetch by hand):
+  ack-before OK; offer arrived with tcp_port 0; reverse
+  connection in 0.2 s; OM2D id/size/name correct; payload
+  sha256 dbad062e...128d byte-identical; ping after 4/4;
+  ack-after OK; guest OM0 after OK. SUMMARY all-true.
+  (The first harness run without the drain-to-EOF step is
+  what exposed the FIN landmine: download_ok=true but
+  ping_after=0/4, ack_after=false.)
+- Real frontends, guest as SERVER: SX GUI (demo mode,
+  initiator at 192.168.11.11) + Windows FLTK GUI (demo
+  mode, responder): all 7 script lines in canonical order,
+  "[demo] demo complete" on the SX screen, and
+  recv_demo-hello.txt on Windows with sha256
+  eea588b3...869, byte-identical to the demo file body.
+  (An earlier attempt at 192.168.11.12 failed for an
+  unrelated reason: .12 is a real AirPlay receiver on this
+  LAN, and the PC's neighbour entry sent the SYN-ACKs to
+  the wrong MAC. Not a stack result; rerun at .11.)
+- Real frontends, guest as DOWNLOADER (regression): SX GUI
+  (demo responder at 192.168.11.22) + Windows GUI (demo
+  initiator): full script, "[demo] demo complete", and the
+  received demo file's bytes verified inside the written-
+  back guest image.
+- Builds, no new warnings: Ubuntu console + FLTK GUI
+  (CMake); Windows console (MinGW cross, 294,733 B, md5
+  262e7edb0541b2888beee1c1f1b4c213) and GUI (manual MinGW
+  recipe, 1,686,769 B, md5 7cd7fca0b309978eb02b66242e889628);
+  X68000 console (md5 c42e216bb484b4521ab6e177afe5cc40)
+  and SX (md5 4db143ebfaea79e577573f761f31d11b) - the
+  your_files copies carry the same hashes. All 7 host test
+  suites pass (test_serialize, test_sjis, test_broadcast,
+  test_presence, test_self_filter, test_deferred_get,
+  test_filetransfer).
+
+### Not verified
+
+- Real X68000 hardware: everything above is pix68k. The
+  vendor stack served for years on hardware, so the SYN
+  wedge may be an emulator-timing interaction; the reverse
+  path works regardless, but the claim "INETD wedges on
+  inbound SYN" is an INETD x pix68k result, not an INETD
+  result.
+- hfsnet serving with the new path: not re-run live. The
+  reverse path uses only broadcast UDP + outbound TCP, both
+  proven on hfsnet by the download direction; the one
+  hfsnet-specific unknown is the relay forwarding an
+  outbound connection to an ephemeral port, which is an
+  ordinary outbound connection from the relay's viewpoint.
+- Whether a non-SYN inbound segment (e.g. a bare ACK) to a
+  closed port also wedges the stack: untested; omnimsg
+  cannot prevent stray inbound segments either way, and no
+  part of the design depends on the answer.
+- NetBSD/x68k: unaffected code path (POSIX listener), still
+  unbuilt.
+
+Full report with the probe-by-probe evidence:
+~/workspace/omnivid-work/inetd-fix/REPORT.md. No commit/push.
+
+## 2026-11-30: own address under INETD - one shared source
+
+Three displays read "our own address": the member-list self
+entry, the send echo's from-address, and the X68000 default
+nick's "(ip)" suffix. Under INETD.X the nick suffix was lost
+("Human68k" with no address, while hfsnet showed it), and the
+self entry was assumed to be address-less there too. Measured
+on pix68k GUI mode + INETD.X 1.20 (guest 192.168.11.22) with a
+harness linking the real core, baseline vs fixed in one boot
+(full log: ~/workspace/omnivid-work/addrprobe/plog.txt):
+
+- The nick suffix had its own private probe in
+  omni_core_init(): a throwaway UDP socket, connect() to the
+  broadcast destination, then getsockname(). Reproduced in
+  isolation in the harness: on an unbound socket under INETD
+  that returns 0.0.0.0, so the suffix was silently skipped.
+  (Desktop stacks assign the outgoing interface's address as
+  the socket's local name on connect(); this stack only ever
+  fills the local address in at bind() - the observable
+  contract, matching the earlier in-tree finding that
+  getsockname() here reports addresses for bound sockets
+  only. The libsocket-internal half is inference: the
+  toolchain ships libsocket as a binary only.)
+- The self entry and the echo were NOT actually broken:
+  their probes (sock_local_ip_toward / sock_first_local_ip)
+  already read the TCPPACK interface list through the TI
+  get_iface_list call, and the baseline run shows both
+  carrying 192.168.11.22 under INETD. The "both probes
+  report 0 under INETD" note written with the self entry was
+  a stale assumption from Mac-only testing; it has been
+  corrected in the code.
+
+Fix: one shared source, own_primary_addr() in omni_core.c
+(local address toward the first broadcast destination, else
+the first local interface address, else 0), now used by all
+three consumers; the nick block's getsockname() probe is
+deleted. On X68000 both underlying probes are the TI walk,
+so INETD and hfsnet take the identical path - hfsnet's guest
+driver implements TI_get_iface_list and carries the same
+"TCP/IP" resident block (guest/head.S, guest/hfsnet.c in
+the hfsnet tree), so no hfsnet regression is possible from
+the mechanism change (code-path argument; the ix68k rig was
+busy with other work, so no live hfsnet re-run this time).
+The X68000 reverse-fetch path also reads
+sock_local_ip_toward() and is untouched. IP Messenger has
+no equivalent of this issue (a platform-probe detail;
+Windows getsockname() works there), so no design comparison
+applies.
+
+Fixed-run evidence (same boot): my_nick =
+"Human68k(192.168.11.22)", self entry ip = 192.168.11.22
+with the suffixed nick, echo on_chat ip = 192.168.11.22.
+
+Verification: all 8 host suites pass. Builds, no new
+warnings: Ubuntu console + FLTK GUI (CMake); Windows
+console (CMake/MinGW, 299,860 B) and GUI (manual MinGW
+recipe, 1,689,559 B, verification only, not deployed);
+X68000 console (106,684 B) and SX (108,338 B; only the
+pre-existing kit-header / gui_sx.c format warnings in
+untouched code). Refreshed your_files binaries: omnimsg.x
+106,684 B (md5 345cda495d9bda84bafdcfb6be034b2e),
+omnimsg-sx.x 108,338 B (md5 0881211b2f9500f8ec6790cf5ead14be).
+No commit/push.
+
+## 2026-11-30: reverse-fetch verified live on hfsnet (ix68k rig)
+
+The reverse-fetch path (previous entry's fix, written for
+INETD) had never run on hfsnet, which presents the same TI
+API to the guest. Verified live on the ix68k + hfsnet rig
+(SX guest on the Mac, guest on-wire identity 192.168.11.8;
+Windows GUI on DESKTOP-KC4KPMK, 192.168.11.15), with the
+current tree on both sides: Windows GUI rebuilt with the
+manual MinGW recipe (1,689,559 B, md5
+4b46bd6f636555092a27722b754581a6, deployed to the PC);
+omnimsg-sx.x rebuilt byte-identical to the shipped loose
+binary (108,338 B, md5 0881211b2f9500f8ec6790cf5ead14be).
+All 8 host suites pass. The rig used the dedupe host
+variant (dual-homed Mac and PC on one /24); the product
+hfsnet code was not touched.
+
+Run 1, guest serves (demo mode both ends; the guest is
+the initiator because 192.168.11.8 < 192.168.11.15): PASS.
+All 7 demo lines in order, exactly once, on both logs;
+"[demo] demo complete" on both sides. Windows log:
+"reverse fetch: asking 192.168.11.8 to connect to
+192.168.11.15:54693...", "reverse connection from
+192.168.11.8", download complete. Host log at 13:10:13:
+guest received the 34-byte OM2R, then OPEN + CONNECT
+(result=1) and SEND 18 (OM2D header) + 14 (name) + 165
+(body), RECV 0 (EOF drain), CLOSE. The hfsnet host
+forwards the guest's OUTBOUND connection to the fetcher's
+ephemeral port. Byte identity three ways: the file the
+Windows side saved, the canonical demo body and the file
+extracted from the written-back guest image all md5
+e425634cdb6fb427931680d1f1729cfb. Post-transfer chat
+exchanged both ways, exactly once each.
+
+Run 2, desktop serves classic, guest fetches: PASS with
+DATA2.TXT (333 B). Windows log: two "file connection from
+192.168.11.8" (one per fetch); guest: "download complete:
+recv_DATA2.TXT". Host log at 13:31:40: CONNECT result=1,
+SEND 8 (OM2G + id), RECV 18 (header) + 342 (name + body).
+The file extracted from the written-back image (stored
+as RECV_DAT.TXT) is byte-identical to the source, md5
+6384349d783d82e0e078b4ef184036d7. Post-transfer chat
+exchanged both ways, exactly once each. So a guest fetch
+from a classic desktop listener also works through
+hfsnet: the guest only ever connects OUT, as designed.
+
+Found on the way (not an hfsnet problem): the first
+run-2 attempt offered WINSEND2.TXT and the guest failed
+with "[error] too many existing files for WINSEND2.TXT"
+after connecting and receiving the full stream (host log
+13:25:54: RECV 377 = header + name + body). Cause: this
+FD volume truncates file names to 8.3 (proof: DATA2.TXT
+was stored as RECV_DAT.TXT; this morning's WINSEND.TXT
+download is stored as RECV_WIN.TXT). Every never-
+overwrite candidate for WINSEND2.TXT ("recv_WINSEND2",
+"recv_WINSEND2_1", ... "_99") shares the 8-character
+prefix RECV_WIN with that existing file, so all 100
+existence probes hit it. A discriminator offer,
+WINSEND3.TXT, failed with the same error exactly as
+predicted (13:35:58), while the collision-free DATA2.TXT
+succeeded. The core's Human68k naming assumes the native
+18.3 name space (counter placed after character 8);
+on an 8.3 volume the counter is beyond the truncation
+point and the scheme collapses whenever a same-prefix
+recv_* file already exists. No fix adopted here: the
+right scheme for 8.3 volumes (counter inside the first
+8 characters, or strict 8.3 naming on such volumes) is
+a design decision left open. Real Human68k-format disks
+(18.3) are unaffected.
+
+Rig left as found: guest image and hostdrv-a/OMNISX.X
+restored to the pre-run copies, all test processes
+stopped, the NetBSD ix68k instance untouched. No
+commit/push.
+
+## 2026-11-30: received-file naming is 8.3-safe on X68000
+
+Defect (found live earlier the same day, see the hfsnet
+entry above): the never-overwrite candidates
+recv_<name>, recv_<name>_1 ... _99 assume the Human68k
+18.3 name space. On a volume that truncates to 8.3, every
+candidate for WINSEND2.TXT collapsed onto the existing
+RECV_WIN.TXT (from WINSEND.TXT) and the download failed
+with "too many existing files" after the full stream had
+arrived.
+
+Fix (user direction: "name in 8.3 form"; X68000 builds
+only, desktop naming unchanged). New header-only unit
+src/recv_name.h generates the candidates in 8.3 form
+from the start:
+
+    R<stem><NN><ext>
+
+- "R" marks the file as received (the old "recv_" prefix
+  does not fit an 8.3 base alongside a counter).
+- <stem> is the offered base name, SJIS-truncated to
+  5 bytes (never splitting a double-byte character;
+  "." and space become "_"), so stem + counter always
+  fit the 8 base characters.
+- <NN> is the never-overwrite counter 00-99, always
+  present and INSIDE the 8 base characters, so all 100
+  candidates are pairwise distinct by construction and
+  no truncation can merge them.
+- <ext> is the original extension (dot + at most
+  3 bytes), split from the base at the last dot found
+  by an SJIS-aware walk (never a trail byte).
+- The in-progress file is R<stem>.PRT.
+- After all 100 candidates, the same "too many existing
+  files" error as before. Never overwrite, as before.
+
+IP Messenger comparison (design rule): not applicable -
+this is a host file-system naming detail of the X68000
+port; IPMsg has no equivalent constraint.
+
+tests/test_recv_name.c pins the generator: exact names
+(WINSEND2.TXT -> RWINSE00.TXT; the SJIS name
+"にほんご.bin" -> stem にほ (4 bytes) -> Rにほ00.bin),
+every candidate <= 8.3, pairwise distinct, still
+distinct under simulated 8.3 truncation, no split SJIS
+characters, dot/space mapping, extension truncation,
+counter clamping, the .PRT name. Host suites: 9/9 pass
+(serialize, sjis, broadcast, presence, self_filter,
+self_entry, deferred_get, recv_name, filetransfer).
+Builds, no new warnings: Ubuntu console + FLTK GUI
+(897,024 B, md5 34f41263f883952a488c720428addadd);
+Windows console (305,544 B, md5
+dcda229fc81b28b92d7e01199c7adb87) + GUI (1,690,071 B,
+md5 d00a02a75829af6a6caa844d5fc19304); X68000 console
+omnimsg.x 107,196 B md5 a05fef679457262719db37842e42585f
+and SX omnimsg-sx.x 108,940 B md5
+07744f92addfcb17a6eaf8954b7c15f3 (your_files copies
+refreshed).
+
+Live, ix68k + hfsnet (Mac SX guest, rig-only dedupe
+host; guest FD image preloaded with this morning's
+RECV_WIN.TXT - the exact collision precondition;
+protocol-level offer fixture on the Windows PC):
+- WINSEND2.TXT (347 B) -> RWINSE00.TXT, succeeds where
+  the old scheme failed; bytes md5
+  932e86c7a5313c8e40533fd73cfd91c0, identical.
+- WINSEND3.TXT (333 B) -> RWINSE01.TXT (counter advanced
+  past RWINSE00); md5 d012b2e1bd566c90bcdf9889cf0b1d4b,
+  identical.
+- FRESH1.TXT (500 B) -> RFRESH00.TXT; md5
+  8fd0e6ca26b22e5c0f028875c02db210, identical.
+Guest image and host OMNISX.X restored to the pre-run
+copies afterwards; the NetBSD ix68k instance on the Mac
+was not disturbed.
+
+### pix68k pass (GUI mode + INETD, real frontends)
+
+Same current build (reverse-fetch + Members self entry +
+own_primary_addr + this 8.3 fix) re-verified on pix68k:
+
+1. Members self entry / nickname suffix: SX guest on the
+   20 MB HD image at 192.168.11.22 shows its own entry
+   "SX-Window (192.168.11.22)" in Members before any peer
+   appears (frame-dump capture). The Windows GUI's member
+   list renders the same peer as "SX-Window(192.168.11.22)
+   (192.168.11.22)", and its own self entry as
+   "DESKTOP-KC4KPMK (192.168.11.15) (self)".
+2. Demo both directions (SX demo mode <-> Windows GUI
+   --demo, current GUI build md5 d00a02a75829af...):
+   - Guest .22 (responder; Windows .15 initiates): all 7
+     script lines in order on both logs, "[demo] demo
+     complete" on both; Windows log shows "[info] file
+     connection from 192.168.11.22" (guest connected OUT
+     to the classic listener). The guest saved the demo
+     file as Rdemo-00.txt on the HD image; sha256
+     eea588b39f779b7c629f8939de2eee3aa1d0b2e21212bba62932686403154869,
+     byte-identical to the expected demo body.
+   - Guest .11 (initiator; guest serves): all 7 lines in
+     order on the guest log, "[demo] demo complete";
+     Windows fetched via reverse-fetch and its
+     recv_demo-hello.txt hashes to the same sha256.
+     Both sides alive afterwards in both directions.
+     (The Windows-side log window for the .11 run sat
+     behind the user's browser and was not captured; the
+     guest log interleaves both sides' lines and the
+     received file is byte-identical.)
+3. 8.3 collision under INETD: FD image (8.3-truncating
+   volume) with RECV_WIN.TXT (142 B) pre-placed and the
+   current console core; the Windows fixture offered
+   WINSEND2.TXT and the guest fetched it -> RWINSE00.TXT
+   created next to the untouched RECV_WIN.TXT, md5
+   932e86c7a5313c8e40533fd73cfd91c0, byte-identical,
+   verified from the written-back image. The core's own
+   notices in the guest log (HLOG.TXT): "receiving
+   WINSEND2.TXT (347 bytes) -> RWINSE00.TXT", "download
+   complete: RWINSE00.TXT".
+   Driving note: the interactive console could not be
+   driven under pix68k GUI mode - System Events queries
+   hang against the emulator app (its window was not
+   capturable either), and the console frontend does not
+   consume redirected stdin (proven live: app online via
+   GETCMD.TXT redirection, no fetch, /quit not executed).
+   The fetch was therefore driven by a guest harness
+   (getter.c, test tooling in the work dir) that links
+   the production core and issues omni_core_get_deferred
+   for the offer - the same pattern as the srvharness
+   runs of the INETD investigation; the naming code under
+   test is the core's receive path, shared by all
+   frontends. OMNIMSG.X was omitted from this FD image
+   to make room for the harness (GETTER.X 95,436 B).
+
+Rig state afterwards: all test processes stopped on
+Mac and PC, fixture task and files deleted, the NetBSD
+ix68k instance untouched. No commit/push.
+
+## 2026-11-30 evening: Windows <-> macOS GUI check (current builds)
+
+Re-verification of the desktop pair with current-tree
+builds was attempted; the network side checks out, but
+driving the Mac GUI from the agent is currently blocked
+(details below), so the GUI-driven transfers could not
+be executed.
+
+Builds (tree state: all code through the 8.3 fix; only
+README.md changed afterwards):
+
+- Windows GUI: fresh MinGW-cross build in the VM with
+  the manual recipe, 1,690,071 B, md5
+  cf2b355aeb11b4b24bdd6cf5d38ec1a3, deployed to
+  E:\work\omni-pix68k\omnimsg-gui.exe (the previous
+  d00a02a7 build is kept alongside as
+  omnimsg-gui-d00a.exe). Same size as the d00a build;
+  about 10% of bytes differ (build-environment noise -
+  the sources are identical).
+- macOS GUI: manual clang build on the Mac against
+  FLTK 1.3.11 (~/ui-proto/fltk-1.3.11), 657,168 B, md5
+  437553f66318e2e3960a31057333e032, in
+  ~/omnimsg-winmac-build; run copy in ~/omni-winmac/.
+
+Verified:
+
+- Both GUIs launched with --broadcast 192.168.11.255.
+  The Windows member list shows "DESKTOP-KC4KPMK
+  (192.168.11.15) (self)" and "A1993 (192.168.11.8)",
+  and the peer entry stayed fresh well past the 135 s
+  expiry, so the Mac instance's presence reaches
+  Windows with the current builds.
+- Windows -> Mac chat: "hello mac from windows" sent
+  from the Windows GUI; the core echo appears exactly
+  once in the Windows log. (Its display on the Mac
+  side is unverifiable - see the blocker.)
+
+Blocker: the Mac GUI cannot be seen or driven by the
+omni-vid drive agent. The FLTK app itself runs
+(frontmost; CGWindowList reports its window at (0,25),
+720x548, onscreen), but agent screenshots show only
+the wallpaper (other applications' windows blanked),
+screencapture -l of the window fails, System Events
+returns -1719 (Accessibility not granted to
+osascript), and CGEvent clicks/keys posted by the
+agent's helpers do not reach the app (two Mac->Windows
+chat attempts; nothing arrived on Windows). This
+matches the TCC grants for the agent/helper context
+having been lost; the si_driver bridge works precisely
+because it is a signed, never-rebuilt binary whose
+grants persist. A new driver binary would need fresh
+grants in System Settings on the Mac, which cannot be
+done remotely. (The com.renatus.omni-scshot agent was
+not touched, per instruction.)
+
+Consequences: the GUI-driven file transfers (Get on
+the Mac for Windows -> Mac, Offer on the Mac for
+Mac -> Windows) and the Mac -> Windows chat could not
+be executed, so there is no SHA-256 transfer evidence
+for this pair with the current builds. The desktop
+transfer path itself is unchanged since the
+2026-11-27 Win<->Mac verification (both directions,
+SHA-256 match). Test payloads WIN2MAC.TXT and
+MAC2WIN.TXT (3,121 B each; sha256 cbe3735c... and
+77c7c488...) remain in the two run directories for a
+retry.
+
+Video: VNC (TCP 5900) is enabled on the Mac and
+reachable from the PC; TigerVNC viewer 1.14.1
+(placed at E:\work\vncviewer.exe) connects, but macOS
+Screen Sharing demands the Mac account's
+username/password (auth dialog observed on the PC),
+so the composite recording cannot proceed without
+the user. Options: the user enters the Screen Sharing
+password on the PC once; or the omni-vid context's
+TCC permissions (Screen Recording + Accessibility)
+are granted again in System Settings, which would
+also unblock the functional test above; or a
+Windows-side-only composition.
+
+Rig changes left in place: the PC drive script gained
+startvnc/killvnc actions and run-job.ps1 an optional
+third parameter (backup omni-vid-drive.ps1.bak-
+20261130); the Mac mac-drive.sh gained startgui/
+killgui/gfront/gwininfo/gwinmove/allwin actions
+(backup mac-drive.sh.bak-20261130) - note the
+agent-route startgui instance never showed a usable
+window; the LaunchServices bundle route was used for
+the test instance. All test processes stopped
+afterwards. No commit/push.
