@@ -396,6 +396,16 @@ static void handle_user_line(const char *line) {
 }
 
 int main(int argc, char **argv) {
+#if defined(_WIN32)
+  /* The core treats the Windows console as code page 932
+     (Shift_JIS) and does no conversion. Modern terminals
+     (Windows Terminal, PowerShell 7) default the console to
+     UTF-8 instead, which garbles both display and input, so
+     pin the console code pages to 932 before anything is
+     printed or read. */
+  SetConsoleOutputCP(932);
+  SetConsoleCP(932);
+#endif
   setvbuf(stdout, NULL, _IONBF, 0);
   setvbuf(stderr, NULL, _IONBF, 0);
 
