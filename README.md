@@ -55,6 +55,7 @@ Interactive commands:
   /send <path>         offer a file to everyone on the LAN
   /files               list files offered by others
   /get <id>            download an offered file (saved as recv_<name>,
+                       on X68000 as R<name><number> in 8.3 form,
                        never overwriting an existing file)
 ```
 On X68000, /send serves one receiver without opening a TCP listener:

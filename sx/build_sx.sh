@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 DST=$SXDIR/samples/omnimsg/src
 mkdir -p "$DST"
 cp src/gui_sx.c src/omni_core.c src/omni_demo.c "$DST/"
-cp src/omni_core.h src/omni_demo.h src/net_compat.h src/net_serialize.h src/sjis.h "$DST/"
+cp src/omni_core.h src/omni_demo.h src/net_compat.h src/net_serialize.h src/sjis.h src/recv_name.h "$DST/"
 
 cd "$SXDIR"
 CC=m68k-xelf-gcc

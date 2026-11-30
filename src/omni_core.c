@@ -29,6 +29,7 @@
 #include "omni_core.h"
 #include "net_compat.h"
 #include "net_serialize.h"
+#include "recv_name.h"
 #include "sjis.h"
 
 #include <stdarg.h>
@@ -1197,24 +1198,30 @@ static int receive_stream(sock_t s, const offer_t *o) {
   char safe[520];
   make_safe_filename(name, safe, (int)sizeof(safe));
 
-  /* Build the local names. Never overwrite an existing file: the
-     first choice is recv_<name>, then recv_<base>_1<ext>,
-     recv_<base>_2<ext>, ... The transfer goes to a temporary file
-     first and is renamed only when it completes, so a failed
-     transfer never leaves a complete-looking file behind.
-     The names must stay valid on Human68k too: a single dot, a
-     name part of at most 18 characters and an extension of at
-     most 3. Appending the counter or the temporary suffix after
-     the extension (recv_<name>.1 / recv_<name>.part) breaks that
-     rule whenever the offered name has an extension - verified
-     on XEiJ + hfsnet 2026-11-27, where creating
-     "recv_winfile.bin.part" failed outright. So the counter goes
-     before the extension and the temporary name is
-     recv_<base>.prt. */
+  /* Build the local names. Never overwrite an existing file.
+     The transfer goes to a temporary file first and is renamed
+     only when it completes, so a failed transfer never leaves
+     a complete-looking file behind.
+     Desktop scheme: the first choice is recv_<name>, then
+     recv_<base>_1<ext>, recv_<base>_2<ext>, ... The counter
+     goes before the extension and the temporary name is
+     recv_<base>.prt: appending the counter or the temporary
+     suffix after the extension (recv_<name>.1 /
+     recv_<name>.part) produces names with a second dot and an
+     over-long extension, which Human68k rejects - verified on
+     XEiJ + hfsnet 2026-11-27, where creating
+     "recv_winfile.bin.part" failed outright.
+     X68000 scheme (recv_name.h): the candidates are generated
+     in strict 8.3 form, R<stem><NN><ext> with the counter
+     inside the 8 base characters. The long scheme collapses
+     on a volume that truncates names to 8.3: all of its
+     candidates share the same first 8 characters, so one
+     existing file blocks every candidate (seen live on the
+     ix68k + hfsnet rig, 2026-11-30). */
   char base[520];
   char ext[64];
   {
-    const char *dot = strrchr(safe, '.');
+    const char *dot = recv_name_last_dot(safe);
     if (dot && dot != safe && (size_t)(dot - safe) < sizeof(base) &&
         strlen(dot) < sizeof(ext)) {
       memcpy(base, safe, (size_t)(dot - safe));
@@ -1225,14 +1232,6 @@ static int receive_stream(sock_t s, const offer_t *o) {
       ext[0] = '\0';
     }
   }
-#if defined(__human68k__)
-  /* Keep "recv_" + base + "_99" within the 18-character name
-     limit, and the extension within 3 characters (plus the dot).
-     Truncate at a character boundary: cutting a Shift_JIS name
-     at a fixed byte offset could split a 2-byte character. */
-  sjis_truncate(base, 10);
-  sjis_truncate(ext, 4);
-#endif
 
   char outname[600];
   {
@@ -1240,11 +1239,15 @@ static int receive_stream(sock_t s, const offer_t *o) {
     int found = 0;
     for (n_try = 0; n_try < 100 && !found; n_try++) {
       FILE *probe;
+#if defined(__human68k__)
+      recv_name_83(base, ext, n_try, outname, sizeof(outname));
+#else
       if (n_try == 0) {
         snprintf(outname, sizeof(outname), "recv_%s%s", base, ext);
       } else {
         snprintf(outname, sizeof(outname), "recv_%s_%d%s", base, n_try, ext);
       }
+#endif
       probe = fopen(outname, "rb");
       if (!probe) {
         found = 1;
@@ -1254,13 +1257,16 @@ static int receive_stream(sock_t s, const offer_t *o) {
     }
     if (!found) {
       noticef("[error] too many existing files for %s", safe);
-      sock_close(s);
       return -1;
     }
   }
 
   char partname[640];
+#if defined(__human68k__)
+  recv_part_name_83(base, partname, sizeof(partname));
+#else
   snprintf(partname, sizeof(partname), "recv_%s.prt", base);
+#endif
 
   FILE *fp = fopen(partname, "wb");
   if (!fp) {
