@@ -530,6 +530,53 @@ static inline int omni_ti_broadcast_addrs(uint32_t *out, int max) {
   return n;
 }
 
+/* Fill out[] with the local interface addresses themselves
+ * (s_addr values, network byte order) from the TI interface
+ * list, validated the same way as omni_ti_broadcast_addrs().
+ * Returns the count (0 = unavailable). */
+static inline int omni_ti_local_addrs(uint32_t *out, int max) {
+  void *entry = omni_ti_find_entry();
+  long top;
+  struct omni_ti_iface *it;
+  int n = 0, guard = 0;
+  if (!entry) {
+    return 0;
+  }
+  top = omni_ti_call(entry, 6 /* _TI_get_iface_list */, NULL);
+  if (top == 0 || top == -1 || (top & 1) ||
+      (unsigned long)top >= 0xC00000UL) {
+    return 0;
+  }
+  for (it = (struct omni_ti_iface *)top; it && guard < 16;
+       guard++) {
+    uint32_t ip, mask, bcast;
+    memcpy(&ip, &it->my_ip_addr, 4);
+    memcpy(&mask, &it->net_mask, 4);
+    memcpy(&bcast, &it->broad_cast, 4);
+    if (ip != 0 && bcast != 0 && (ip >> 24) != 127 &&
+        (ip | ~mask) == bcast) {
+      int dup = 0, i;
+      for (i = 0; i < n; i++) {
+        if (out[i] == ip) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup && n < max) {
+        out[n++] = ip;
+      }
+    }
+    if (!it->next) {
+      break;
+    }
+    if (((unsigned long)it->next & 1) ||
+        (unsigned long)it->next >= 0xC00000UL || it->next == it) {
+      break;
+    }
+    it = it->next;
+  }
+  return n;
+}
 #endif /* __human68k__ */
 
 /* Directed broadcast for a host-order IPv4 address and prefix
@@ -697,6 +744,79 @@ static inline int net_broadcast_addrs(uint32_t *out, int max) {
     freeifaddrs(list);
     return n;
   }
+#endif
+}
+
+/* Local IPv4 address (s_addr, network byte order) used to talk
+   to the peer at dst_ip (dotted string); 0 when it cannot be
+   determined. The demo driver uses it to pick the initiator /
+   responder role. Desktop stacks: a throwaway UDP connect() +
+   getsockname() probe (connect() on a datagram socket sends
+   nothing). X68000: the TI interface list, because under INETD.X
+   getsockname() only reports addresses for bound sockets. */
+static inline uint32_t sock_local_ip_toward(const char *dst_ip) {
+#if defined(__human68k__)
+  uint32_t addrs[4];
+  int n;
+  (void)dst_ip;
+  n = omni_ti_local_addrs(addrs, 4);
+  return (n > 0) ? addrs[0] : 0;
+#else
+  sock_t probe;
+  struct sockaddr_in dest;
+  struct sockaddr_in me;
+  socklen_t me_len;
+  uint32_t result = 0;
+  if (!dst_ip) {
+    return 0;
+  }
+  probe = socket(AF_INET, SOCK_DGRAM, 0);
+  if (probe == INVALID_SOCKET) {
+    return 0;
+  }
+  memset(&dest, 0, sizeof(dest));
+  dest.sin_family = AF_INET;
+  dest.sin_port = htons(24250);
+  if (inet_pton(AF_INET, dst_ip, &dest.sin_addr) != 1) {
+    sock_close(probe);
+    return 0;
+  }
+  memset(&me, 0, sizeof(me));
+  me_len = (socklen_t)sizeof(me);
+  if (connect(probe, (struct sockaddr *)&dest,
+              (socklen_t)sizeof(dest)) == 0 &&
+      getsockname(probe, (struct sockaddr *)&me, &me_len) == 0) {
+    result = me.sin_addr.s_addr;
+  }
+  sock_close(probe);
+  return result;
+#endif
+}
+
+/* 1 when ip (s_addr, network byte order) is one of this
+   machine's own interface addresses. A multi-homed machine
+   hears its own broadcasts on its other interfaces and can
+   register itself as a peer; the demo driver uses this to skip
+   such entries. Desktop: the source address chosen for a
+   datagram to a local destination is that destination itself.
+   X68000: membership in the TI interface list. */
+static inline int sock_is_local_ip(uint32_t ip) {
+#if defined(__human68k__)
+  uint32_t addrs[4];
+  int n = omni_ti_local_addrs(addrs, 4);
+  int i;
+  for (i = 0; i < n; i++) {
+    if (addrs[i] == ip) {
+      return 1;
+    }
+  }
+  return 0;
+#else
+  char dotted[16];
+  const unsigned char *b = (const unsigned char *)&ip;
+  snprintf(dotted, sizeof(dotted), "%u.%u.%u.%u", b[0], b[1], b[2],
+           b[3]);
+  return sock_local_ip_toward(dotted) == ip;
 #endif
 }
 

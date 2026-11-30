@@ -65,6 +65,24 @@ Shift_JIS. X68000 and a Japanese Windows console (CP932) use that
 as-is; the macOS/Linux builds convert between the UTF-8 terminal
 and Shift_JIS automatically. Characters outside Shift_JIS cannot
 be sent.
+
+Demo mode
+---------
+The GUI frontends have an automatic demo mode for showing two
+machines talking to each other unattended. When a peer appears,
+the side with the smaller (IP, then nick) greets in Japanese,
+the other side introduces itself, they exchange two more chat
+lines, the first side offers a small text file
+(`demo-hello.txt`), the other downloads it automatically and
+confirms, and the first side closes. Each step waits at most
+about 20 seconds; on a timeout the demo stops quietly and the
+app keeps working normally.
+
+- FLTK GUI: start with `omnimsg-gui --demo`.
+- SX-Window GUI: put a file named `DEMO` in the folder the app
+  starts in (SX apps launched from the desktop get no arguments).
+
+The console version has no demo mode.
 Download
 --------
 - [omnimsg.exe (windows)](https://raw.githubusercontent.com/renatus-novus-x/omnimsg/main/bin/omnimsg.exe)

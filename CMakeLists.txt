@@ -49,6 +49,7 @@ if (OMNI_GUI)
   if (FLTK_FOUND)
     add_executable(omnimsg-gui WIN32
       src/gui_fltk.cpp
+      src/omni_demo.c
     )
     target_link_libraries(omnimsg-gui omni_core ${FLTK_LIBRARIES})
     target_include_directories(omnimsg-gui PRIVATE ${FLTK_INCLUDE_DIR})

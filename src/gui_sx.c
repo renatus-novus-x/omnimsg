@@ -51,6 +51,7 @@
 #include <task.h>
 
 #include "omni_core.h"
+#include "omni_demo.h"
 
 /* ---- window constants (from the kit skeleton, retargeted) ---- */
 #define WINTITLE	((_LASCII) "\x0aomnimsg SX")
@@ -94,6 +95,8 @@ static char status_line[LINE_MAX];
 static char inbuf[LINE_MAX];
 static int inlen = 0;
 static int net_online = 0;
+static omni_demo demo_drv;
+static int demo_on = 0;
 
 /* Redraw regions. The direct-draw path (see main) repaints only
  * the regions whose content changed: a keystroke dirties only
@@ -270,6 +273,8 @@ int main(void)
 		cv.errorCode = 0;
 		if (net_online) {
 			omni_core_poll();
+			if (demo_on)
+				omni_demo_tick(&demo_drv);
 		}
 		/* E_UPDATE can be starved when idle events keep the queue
 		 * busy, and WMUpdate() needs a genuine update event, so
@@ -340,7 +345,26 @@ BOOLEAN init(ComVal *pcv)
 	cb.on_peers_changed = cb_peers;
 	cb.ud = NULL;
 
-	net_online = (omni_core_init(&cfg, &cb) == 0);
+	/* Demo mode is on when a file named DEMO exists in the
+	   current directory (SX apps launched from the desktop get
+	   no arguments). The label is "SX-Window" plus the Shift_JIS
+	   character for "edition". */
+	{
+		FILE *df = fopen("DEMO", "rb");
+		if (df) {
+			static const char label[] = {
+				'S', 'X', '-', 'W', 'i', 'n', 'd', 'o', 'w',
+				(char)0x94, (char)0xC5, '\0'
+			};
+			fclose(df);
+			omni_demo_init(&demo_drv, &cb, label);
+			demo_on = 1;
+		}
+	}
+
+	net_online = (omni_core_init(&cfg,
+	                             demo_on ? omni_demo_callbacks(&demo_drv)
+	                                     : &cb) == 0);
 	if (net_online) {
 		set_status("online - type a message, Enter to send");
 	} else {

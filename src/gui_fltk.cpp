@@ -21,6 +21,7 @@
 */
 
 #include "omni_core.h"
+#include "omni_demo.h"
 
 #include <FL/Fl.H>
 #include <FL/Fl_Window.H>
@@ -198,8 +199,14 @@ static void on_offer_btn(Fl_Widget *, void *) {
   }
 }
 
+static omni_demo g_demo;
+static int g_demo_on = 0;
+
 static void pump(void *) {
   omni_core_poll();
+  if (g_demo_on) {
+    omni_demo_tick(&g_demo);
+  }
   Fl::repeat_timeout(0.05, pump);
 }
 
@@ -220,9 +227,12 @@ int main(int argc, char **argv) {
   const char *nick = NULL;
   int port = 24250;
   const char *bcast = NULL; /* NULL: core auto-selects the subnet broadcast */
+  int demo = 0;
 
   for (int i = 1; i < argc; i++) {
-    if ((strcmp(argv[i], "--nick") == 0 || strcmp(argv[i], "-n") == 0) && i + 1 < argc) {
+    if (strcmp(argv[i], "--demo") == 0) {
+      demo = 1;
+    } else if ((strcmp(argv[i], "--nick") == 0 || strcmp(argv[i], "-n") == 0) && i + 1 < argc) {
       nick = argv[++i];
     } else if ((strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
       port = atoi(argv[++i]);
@@ -257,7 +267,20 @@ int main(int argc, char **argv) {
   cb.on_download_progress = cb_progress;
   cb.on_peers_changed = cb_peers;
 
-  if (omni_core_init(&cfg, &cb) != 0) {
+  if (demo) {
+    /* Demo mode: register the driver's wrapper callbacks; the
+       label is this frontend's name in the core's local encoding
+       (converted to CP932 on Windows, UTF-8 elsewhere). */
+#if defined(_WIN32)
+    std::string label_core = to_core("Windows\xe7\x89\x88");
+    omni_demo_init(&g_demo, &cb, label_core.c_str());
+#else
+    omni_demo_init(&g_demo, &cb, "Windows\xe7\x89\x88");
+#endif
+    g_demo_on = 1;
+  }
+
+  if (omni_core_init(&cfg, g_demo_on ? omni_demo_callbacks(&g_demo) : &cb) != 0) {
     fprintf(stderr, "omni_core_init() failed (invalid nick or network setup)\n");
     return 1;
   }
