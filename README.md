@@ -1,146 +1,132 @@
+[English](README.en.md) | [日本語](README.md)
+
 [![windows](https://github.com/renatus-novus-x/omnimsg/workflows/windows/badge.svg)](https://github.com/renatus-novus-x/omnimsg/actions?query=workflow%3Awindows)
 [![macos](https://github.com/renatus-novus-x/omnimsg/workflows/macos/badge.svg)](https://github.com/renatus-novus-x/omnimsg/actions?query=workflow%3Amacos)
 [![ubuntu](https://github.com/renatus-novus-x/omnimsg/workflows/ubuntu/badge.svg)](https://github.com/renatus-novus-x/omnimsg/actions?query=workflow%3Aubuntu)
 
 Omni Messenger
-===========
+==============
 
-Omni Messenger (omnimsg): a minimal, serverless, cross-platform LAN messenger.
+Omni Messenger（omnimsg）は、サーバーなしで使える軽量なクロスプラットフォーム LAN メッセンジャーです。
 
-![omnimsg demo: Windows and SX-Window exchanging messages and a file](docs/demo-windows-sx.gif)
+![Windows と SX-Window でメッセージとファイルをやり取りする omnimsg のデモ](docs/demo-windows-sx.gif)
 
-Features:
-  - text chat (UDP broadcast within the same subnet)
-  - file transfer (offered over UDP, downloaded over TCP, pull model)
-  - Japanese text in nicknames, chat and file names (Shift_JIS on
-    the wire; see docs/protocol.md)
-  - no server required
-  - builds on:
-      * Windows
-      * macOS / Linux
-      * X68000 (elf2x68k + libsocket, Human68k)
+- 同一サブネット内でのテキストチャット（UDP ブロードキャスト）
+- ファイル転送（UDP でファイルを案内し、受信側が TCP でダウンロード）
+- ニックネーム、チャット、ファイル名の日本語対応（通信には Shift_JIS を使用。[通信仕様](docs/protocol.md)を参照）
+- サーバー不要
+- Windows、macOS、Linux、X68000（elf2x68k + libsocket、Human68k）に対応
 
-Architecture
-------------
-Three frontends (console, FLTK GUI, SX-Window) drive one
-screen-less core through callbacks; platform differences stay
-in the compat layer under it.
+構成
+----
 
-![Architecture](docs/architecture-en.png)
+コンソール、FLTK GUI、SX-Window の3つのフロントエンドが、コールバックを介して共通のコアを使います。各プラットフォームの違いは、コアの下の互換レイヤーで吸収します。
 
-Japanese version: docs/architecture-ja.png
+![Omni Messenger の構成](docs/architecture-ja.png)
 
-Usage
------
-Interactive chat:
+[英語版の構成図](docs/architecture-en.png)
+
+使い方
+------
+
+対話モードでチャットするには、次のように起動します。
+
 ```bash
   omnimsg --nick Alice --broadcast 192.168.0.255
   omnimsg --nick Bob   --broadcast 192.168.0.255
 ```
-Send one message and exit:
+
+メッセージを1件だけ送信して終了するには、`--send` を使います。
+
 ```bash
   omnimsg --nick Alice --broadcast 192.168.0.255 --send "hello"
 ```
-Options:
-```bash
-  --nick <name>        nickname (default: anon)
-  --port <port>        UDP port (default: 24250, file TCP uses port+1)
-  --broadcast <ip>     broadcast address (default: 255.255.255.255)
-  --send <text>        send one message and exit
-  --help               show help
+
+### 起動オプション
+
+```text
+  --nick <name>            ニックネーム（既定はホスト名。X68000 では OS 名）
+  --port <port>            UDP ポート（既定は 24250。ファイル転送の TCP はその次のポート）
+  --broadcast <ip[,ip...]> ブロードキャスト先（既定は各サブネットのブロードキャストアドレス。
+                           取得できない場合は 255.255.255.255）
+  --send <text>           メッセージを1件送信して終了
+  --help                  ヘルプを表示
 ```
-Interactive commands:
-```bash
-  /help                show help
-  /quit                exit
-  /members             list the members on the LAN (including yourself)
-  /send <path>         offer a file to everyone on the LAN
-  /files               list files offered by others
-  /get <id>            download an offered file (saved as recv_<name>,
-                       on X68000 as R<name><number> in 8.3 form,
-                       never overwriting an existing file)
+
+### 対話モードのコマンド
+
+```text
+  /help                ヘルプを表示
+  /quit                終了
+  /members             LAN のメンバー一覧を表示（自分を含む）
+  /send <path>         LAN 上の全員にダウンロード可能なファイルを案内
+  /files               他のメンバーから案内されたファイルの一覧を表示
+  /get <id>            ファイルをダウンロードし、recv_<name> として保存
+                       X68000 では 8.3 形式の R<name><number> として保存
+                       既存のファイルは上書きしない
 ```
-On X68000, /send serves one receiver without opening a TCP listener:
-the offer is broadcast with port 0, and when a receiver downloads,
-it asks the X68000 to connect out to it instead (reverse-fetch);
-the file is then pushed over that outbound connection. Because the
-receiver must be able to accept a connection, file transfer between
-two X68000 machines is not possible; transfers between X68000 and
-Windows / macOS / Ubuntu work in both directions.
 
-Your own messages are echoed locally exactly once; packets that
-originate from your own machine under your own nickname are ignored
-on receive, so running two instances on one machine works cleanly
-as long as they use distinct `--nick` values. The member list
-does include yourself: the core registers your own entry locally
-at startup (marked "(self)"), so it is shown on every platform
-whether or not the network stack loops your own broadcasts back.
+X68000 の `/send` では、TCP の待受を開かずに1台の受信側へ転送します。ポート番号を `0` としてファイルを案内し、受信側から要求が来たら、X68000 側から受信側へ接続してファイルを送ります（reverse-fetch）。受信側に TCP の待受が必要なため、X68000 同士のファイル転送には対応していません。X68000 と Windows、macOS、Ubuntu の間では、どちらの方向にも転送できます。
 
-Japanese text: nicknames, messages and file names travel as
-Shift_JIS. X68000 and a Japanese Windows console (CP932) use that
-as-is; the macOS/Linux builds convert between the UTF-8 terminal
-and Shift_JIS automatically. Characters outside Shift_JIS cannot
-be sent.
+自分が送信したメッセージは画面に1回だけ表示されます。同じ端末から自分のニックネームで送られたパケットは受信時に除外するため、異なる `--nick` を指定すれば、同じ端末で2つのインスタンスを使えます。自分自身は起動時に `(self)` として登録され、自端末からのブロードキャストが返らない環境でもメンバー一覧に表示されます。
 
-Demo mode
----------
-The GUI frontends have an automatic demo mode for showing two
-machines talking to each other unattended. When a peer appears,
-the side with the smaller (IP, then nick) greets in Japanese,
-the other side introduces itself, they exchange two more chat
-lines, the first side offers a small text file
-(`demo-hello.txt`), the other downloads it automatically and
-confirms, and the first side closes. Each step waits at most
-about 20 seconds; on a timeout the demo stops quietly and the
-app keeps working normally.
+ニックネーム、メッセージ、ファイル名は Shift_JIS で通信します。X68000 と日本語の Windows コンソール（CP932）ではそのまま扱い、macOS と Linux では UTF-8 の端末との間で自動変換します。Shift_JIS で表現できない文字は、その文字のままでは送信できません。
 
-- FLTK GUI: start with `omnimsg-gui --demo`.
-- SX-Window GUI: put a file named `DEMO` in the folder the app
-  starts in (SX apps launched from the desktop get no arguments).
+デモモード
+----------
 
-The console version has no demo mode.
-Download
---------
-- [omnimsg.exe (windows)](https://raw.githubusercontent.com/renatus-novus-x/omnimsg/main/bin/omnimsg.exe)
-- [omnimsg (macos)](https://raw.githubusercontent.com/renatus-novus-x/omnimsg/main/bin/omnimsg)
-- [omnimsg (ubuntu)](https://raw.githubusercontent.com/renatus-novus-x/omnimsg/main/bin/omnimsg)
-- [omnimsg.x (x68000)](https://raw.githubusercontent.com/renatus-novus-x/omnimsg/main/bin/omnimsg.x)
+GUI 版には、2台の端末でチャットとファイル転送を自動実演するデモモードがあります。相手が見つかると、IP アドレス、次にニックネームの順に比較して小さい側が日本語で挨拶します。相手が自己紹介した後、さらに2行のメッセージをやり取りします。最初に挨拶した側が `demo-hello.txt` を案内し、相手が自動でダウンロードして受信を確認します。各段階の待ち時間は最大約20秒です。タイムアウト時はデモが終了し、アプリは引き続き使えます。
 
-Build
------
-Windows / macOS / Linux:
+- FLTK GUI は `omnimsg-gui --demo` で起動します。
+- SX-Window GUI は、アプリの起動先フォルダーに `DEMO` という名前のファイルを置きます。SX-Window のデスクトップからの起動では引数を渡せないためです。
+
+デモモードは GUI 版に搭載されています。
+
+ダウンロード
+------------
+
+最新のコンソール版と GUI 版は [GitHub Releases](https://github.com/renatus-novus-x/omnimsg/releases/latest) からダウンロードできます。
+
+- Windows x64
+- macOS Universal（Intel / Apple Silicon）
+- Ubuntu x64
+- X68000（Human68k コンソール / SX-Window）
+
+ビルド
+------
+
+### Windows / macOS / Linux
+
 ```bash
   cmake -S . -B build
   cmake --build build
 ```
-This builds the console version and, when FLTK 1.3 is found, the
-GUI version (`omnimsg-gui`). The GUI is a single FLTK frontend for
-Windows / macOS / Ubuntu / NetBSD-x68k with a member list, chat
-log, file offer bar and input box (layout modeled on IP Messenger).
 
-X68000 (elf2x68k):
+コンソール版をビルドします。FLTK 1.3 が見つかる場合は、GUI 版（`omnimsg-gui`）もビルドします。FLTK GUI は Windows、macOS、Ubuntu、NetBSD-x68k で共通です。メンバー一覧、チャットログ、ファイル案内欄、入力欄を備え、レイアウトは IP Messenger を参考にしています。
+
+### X68000 のコンソール版（elf2x68k）
+
 ```bash
   make -f Makefile.x68k
 ```
-SX-Window version (elf2x68k-sx environment required):
-```bash
-  bash sx/build_sx.sh        # produces omnimsg-sx.x
-```
-Notes (X68000)
---------------
-- Receive is implemented as non-blocking by checking how many bytes are waiting
-  in the receive buffer (SO_SOCKLENRECV).
-- Keyboard input is non-blocking (IOCS _B_KEYSNS/_B_KEYINP), so incoming messages
-  are displayed while you type; your partially typed line is redrawn afterwards.
-  (Runtime verification on X68000 is still pending; see docs/development.md.)
-- The current elf2x68k libsocket does provide poll(); on X68000 /send
-  no longer waits on a listen socket (see the reverse-fetch note
-  above). On POSIX the main loop waits with poll() (stdin + UDP +
-  TCP listen).
-- Sleeping uses IOCS _ONTIME via TRAP #15 to obtain a 1/100-second tick, then busy-waits.
 
-Documentation
--------------
-- docs/protocol.md - wire protocol
-- docs/development.md - implementation status, known issues, test results
-- AGENTS.md - project rules for contributors and AI assistants
+### SX-Window 版（elf2x68k-sx 環境）
+
+```bash
+  bash sx/build_sx.sh        # omnimsg-sx.x を生成
+```
+
+X68000 での動作
+---------------
+
+- 受信は `SO_SOCKLENRECV` で受信バッファのデータ量を確認することで、ノンブロッキングで処理します。
+- キー入力は IOCS の `_B_KEYSNS` / `_B_KEYINP` でノンブロッキングに処理します。入力中もメッセージを表示し、その後に入力途中の行を描き直します。エミュレーターでの検証結果と実機の検証状況は[開発記録](docs/development.md)を参照してください。
+- 現行の elf2x68k libsocket は `poll()` を備えています。X68000 の `/send` は reverse-fetch を使うため、待受ソケットを使いません。POSIX では標準入力、UDP ソケット、TCP 待受ソケットを `poll()` で監視します。
+- 待ち時間は IOCS の `_ONTIME`（TRAP #15）から得られる 1/100 秒の時刻を使い、ビジーウェイトで処理します。
+
+ドキュメント
+------------
+
+- [通信仕様](docs/protocol.md)
+- [開発記録](docs/development.md)（実装状況、既知の問題、検証結果）
+- [開発ガイド](AGENTS.md)（開発者と AI アシスタント向けのプロジェクトルール）
