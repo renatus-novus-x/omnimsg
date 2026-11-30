@@ -39,7 +39,16 @@ Do not design in a way that blocks future Apple Silicon or other CPUs.
   splitting and file-name handling must be Shift_JIS aware
   (`src/sjis.h`): 0x5C and 0x7C can be trail bytes, never treat
   them as separators byte-wise.
-- Out of scope for now: DM, encryption, GUI.
+- Out of scope for now: DM, encryption.
+- GUI (decided 2026-11-27): one FLTK 1.3-series frontend
+  (`src/gui_fltk.cpp`) shared by Windows / macOS / Ubuntu /
+  NetBSD-x68k, an SX-Window native frontend (`src/gui_sx.c`) for
+  X68000, and the console frontend (`src/omnimsg.c`) stays. All
+  frontends sit on the screen-less core (`src/omni_core.c`); the
+  console frontend is the behavioral reference. Per-OS Japanese
+  font names are required in FLTK (its default font cannot render
+  Japanese): Yu Gothic UI (Windows), Hiragino Sans (macOS),
+  Noto Sans CJK JP (Linux).
 - No router traversal / NAT traversal. Same LAN only.
 
 ## Endianness and alignment (critical)
@@ -98,6 +107,12 @@ cc -std=c99 -Wall -Wextra -Isrc tests/test_serialize.c -o test_serialize
 
 cc -std=c99 -Wall -Wextra -Isrc tests/test_sjis.c -o test_sjis
 ./test_sjis
+
+cc -std=c99 -Wall -Wextra -Isrc tests/test_broadcast.c -o test_broadcast
+./test_broadcast
+
+cc -std=c99 -Wall -Wextra -Isrc tests/test_presence.c -o test_presence
+./test_presence
 
 # TCP file transfer end-to-end over loopback (run in a scratch dir):
 cc -std=c99 -Wall -Wextra -Isrc tests/test_filetransfer.c -o test_filetransfer
