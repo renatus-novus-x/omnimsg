@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [ main ]
 
+# FLTK is provisioned exactly as in release.yml: the pinned upstream
+# release archive, verified against its published SHA-256 digest.
+# The release job builds a universal FLTK; this per-push job builds
+# only the runner's native architecture to keep the check fast.
+env:
+  FLTK_VERSION: "1.3.11"
+  FLTK_URL: "https://github.com/fltk/fltk/releases/download/release-1.3.11/fltk-1.3.11-source.tar.bz2"
+  FLTK_SHA256: "ca2e144e5f89173cd094cc273940d56230b1bf613083a0792e6406dc191cd99f"
+
 jobs:
   build:
 
@@ -14,15 +23,27 @@ jobs:
     steps:
     - uses: actions/checkout@v3
 
-    - name: cmake build
+    - name: Build FLTK from the verified release
       run: |
-        mkdir build
-        cd  build
-        cmake ../ -G Xcode
-        cmake --build . --target ALL_BUILD --config Release
-        cmake --build . --target ALL_BUILD --config Debug
+        fltk_archive="fltk-${FLTK_VERSION}-source.tar.bz2"
+        curl --fail --show-error --silent --location --proto '=https' --output "$fltk_archive" "$FLTK_URL"
+        printf '%s  %s\n' "$FLTK_SHA256" "$fltk_archive" | shasum -a 256 -c
+        tar -xjf "$fltk_archive"
+        cmake -S "fltk-${FLTK_VERSION}" -B fltk-build \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13 \
+          -DFLTK_BUILD_TEST=OFF -DOPTION_USE_GL=OFF \
+          -DOPTION_USE_SYSTEM_ZLIB=OFF -DOPTION_USE_SYSTEM_LIBJPEG=OFF -DOPTION_USE_SYSTEM_LIBPNG=OFF \
+          -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
+        cmake --build fltk-build -j
+        cmake --install fltk-build
 
-#    - uses: actions/upload-artifact@v3
-#      with:
-#        name: my-artifact
-#        path: bin/
+    - name: cmake build (console + GUI)
+      run: |
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13 \
+          -DFLTK_SKIP_OPENGL=TRUE -DCMAKE_PREFIX_PATH="$PWD/fltk-install"
+        cmake --build build -j
+        test -x build/omnimsg
+        test -x build/omnimsg-gui
+        ./build/omnimsg --help
