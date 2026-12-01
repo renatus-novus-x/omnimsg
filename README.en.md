@@ -19,7 +19,7 @@ Features:
   - builds on:
       * Windows
       * macOS / Linux
-      * X68000 (elf2x68k + libsocket, Human68k)
+      * X68000 (Human68k / SX-Window, elf2x68k / elf2x68k-sx + libsocket)
 
 Architecture
 ------------
