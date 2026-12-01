@@ -6,10 +6,14 @@ on:
   pull_request:
     branches: [ main ]
 
-# FLTK is provisioned exactly as in release.yml: the pinned upstream
-# release archive, verified against its published SHA-256 digest.
-# Only the Release configuration is built: the installed FLTK is a
-# Release build, and a Debug application would mix CRT variants.
+# Same route as the windows job in release.yml and the documented
+# local recipe (docs/development.md, "Windows GUI cross build"):
+# MSYS2/MinGW, FLTK built from the pinned upstream release archive
+# (SHA-256 verified), the console built with CMake, and the GUI
+# compiled directly and linked statically against libfltk.a,
+# because CMake's find_package(FLTK) does not locate a build-tree
+# FLTK under MinGW. An MSVC build of FLTK was tried first and its
+# build step did not finish on the runner.
 env:
   FLTK_VERSION: "1.3.11"
   FLTK_URL: "https://github.com/fltk/fltk/releases/download/release-1.3.11/fltk-1.3.11-source.tar.bz2"
@@ -18,29 +22,62 @@ env:
 jobs:
   build:
 
-    runs-on: windows-2022
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
 
     steps:
     - uses: actions/checkout@v3
 
-    - name: Build FLTK (MSVC)
-      shell: pwsh
-      run: |
-        $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
-        curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
-        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
-        if ($hash -ne $env:FLTK_SHA256) { throw "FLTK archive SHA-256 mismatch: $hash" }
-        tar -xjf $archive
-        cmake -S "fltk-$env:FLTK_VERSION" -B fltk-build -G "Visual Studio 17 2022" -A x64 `
-          -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
-        cmake --build fltk-build --config Release -j
-        cmake --install fltk-build --config Release
+    - uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        update: true
+        install: >-
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-cmake
+          mingw-w64-ucrt-x86_64-ninja
+          curl
+          tar
+          bzip2
 
-    - name: cmake build (console + GUI, Release)
-      shell: pwsh
+    - name: Build FLTK (MinGW, static)
       run: |
-        cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-          -DCMAKE_PREFIX_PATH="$PWD/fltk-install"
-        cmake --build build --config Release -j
-        if (-not (Get-ChildItem -Recurse build -Filter omnimsg.exe)) { throw "omnimsg.exe was not built" }
-        if (-not (Get-ChildItem -Recurse build -Filter omnimsg-gui.exe)) { throw "omnimsg-gui.exe was not built" }
+        fltk_archive="fltk-${FLTK_VERSION}-source.tar.bz2"
+        curl --fail --show-error --silent --location --proto '=https' --output "$fltk_archive" "$FLTK_URL"
+        printf '%s  %s\n' "$FLTK_SHA256" "$fltk_archive" | sha256sum --check
+        tar -xjf "$fltk_archive"
+        cmake -S "fltk-${FLTK_VERSION}" -B fltk-build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DFLTK_BUILD_TEST=OFF \
+          -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
+        cmake --build fltk-build -j
+        cmake --install fltk-build
+
+    - name: Build console (CMake)
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS=-static -DOMNI_GUI=OFF
+        cmake --build build -j
+        test -f build/omnimsg.exe
+
+    - name: Build GUI (documented manual recipe, with icon)
+      run: |
+        fltk_config="$PWD/fltk-install/bin/fltk-config"
+        gcc -O2 -std=c99 -Wall -Wextra -Isrc \
+          -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS \
+          -c src/omni_core.c -o omni_core.o
+        gcc -O2 -std=c99 -Wall -Wextra -Isrc \
+          -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS \
+          -c src/omni_demo.c -o omni_demo.o
+        g++ -O2 -std=c++11 -Wall -Wextra -Isrc \
+          -I"$PWD/fltk-install/include" \
+          -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS \
+          -c src/gui_fltk.cpp -o gui_fltk.o
+        windres omnimsg-gui.rc -O coff -o omnimsg-gui.res.o
+        g++ -O2 -mwindows -static -o omnimsg-gui.exe \
+          gui_fltk.o omni_demo.o omni_core.o omnimsg-gui.res.o \
+          $(bash "$fltk_config" --ldstaticflags) \
+          -lws2_32 -liphlpapi -lcomctl32
+        test -f omnimsg-gui.exe
