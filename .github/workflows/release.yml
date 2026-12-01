@@ -49,76 +49,70 @@ env:
 
 jobs:
   windows:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
+    # MSVC route, identical to .github/workflows/windows.yml:
+    # Visual Studio 2022 generator, FLTK extracted with
+    # `cmake -E tar` (never a bare `tar` in pwsh - the runner's
+    # System32 bsdtar hangs on this .tar.bz2; see windows.yml),
+    # and the static MSVC runtime (/MT) for both FLTK and the
+    # app, so the shipped binaries need no VC++ redistributable.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.SOURCE_REF }}
           persist-credentials: false
 
-      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
-            curl
-            tar
-            bzip2
-
-      # FLTK from source with MinGW, mirroring the documented local
-      # recipe (docs/development.md, "Windows GUI cross build"): the
-      # GUI is then compiled directly and linked statically against
-      # libfltk.a, because CMake's find_package(FLTK) does not locate
-      # a build-tree FLTK under MinGW.
-      - name: Build FLTK (MinGW, static)
+      - name: Download and extract FLTK
+        shell: pwsh
+        timeout-minutes: 8
         run: |
-          fltk_archive="fltk-${FLTK_VERSION}-source.tar.bz2"
-          curl --fail --show-error --silent --location --proto '=https' --output "$fltk_archive" "$FLTK_URL"
-          printf '%s  %s\n' "$FLTK_SHA256" "$fltk_archive" | sha256sum --check
-          tar -xjf "$fltk_archive"
-          cmake -S "fltk-${FLTK_VERSION}" -B fltk-build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DFLTK_BUILD_TEST=OFF \
-            -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
-          cmake --build fltk-build -j
-          cmake --install fltk-build
+          $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
+          for ($i = 1; $i -le 5; $i++) {
+            curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
+            if ($LASTEXITCODE -eq 0) { break }
+            Write-Host "curl attempt $i failed (exit $LASTEXITCODE), retrying"
+            Start-Sleep -Seconds 10
+          }
+          if ($LASTEXITCODE -ne 0) { throw "FLTK download failed" }
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:FLTK_SHA256) { throw "FLTK archive SHA-256 mismatch: $hash" }
+          cmake -E tar xjf $archive
+          if (-not (Test-Path "fltk-$env:FLTK_VERSION/CMakeLists.txt")) { throw "FLTK extraction incomplete" }
 
-      - name: Build console (CMake)
+      - name: Build FLTK (MSVC, static runtime)
+        shell: pwsh
+        timeout-minutes: 12
         run: |
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS=-static -DOMNI_GUI=OFF
-          cmake --build build -j
+          cmake -S "fltk-$env:FLTK_VERSION" -B fltk-build -G "Visual Studio 17 2022" -A x64 `
+            -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install" `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build fltk-build --config Release -j
+          cmake --install fltk-build --config Release
 
-      - name: Build GUI (documented manual recipe)
+      - name: Build console + GUI (MSVC, static runtime)
+        shell: pwsh
+        timeout-minutes: 10
         run: |
-          fltk_config="$PWD/fltk-install/bin/fltk-config"
-          gcc -O2 -std=c99 -Wall -Wextra -Isrc \
-            -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS \
-            -c src/omni_core.c -o omni_core.o
-          gcc -O2 -std=c99 -Wall -Wextra -Isrc \
-            -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS \
-            -c src/omni_demo.c -o omni_demo.o
-          g++ -O2 -std=c++11 -Wall -Wextra -Isrc \
-            -I"$PWD/fltk-install/include" \
-            -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS \
-            -c src/gui_fltk.cpp -o gui_fltk.o
-          windres omnimsg-gui.rc -O coff -o omnimsg-gui.res.o
-          g++ -O2 -mwindows -static -o omnimsg-gui.exe \
-            gui_fltk.o omni_demo.o omni_core.o omnimsg-gui.res.o \
-            $(bash "$fltk_config" --ldstaticflags) \
-            -lws2_32 -liphlpapi -lcomctl32
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_PREFIX_PATH="$PWD/fltk-install" `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build build --config Release -j
+          if (-not (Test-Path build/Release/omnimsg.exe)) { throw "omnimsg.exe missing" }
+          if (-not (Test-Path build/Release/omnimsg-gui.exe)) { throw "omnimsg-gui.exe missing (FLTK not found?)" }
+          Get-ChildItem build/Release/*.exe | Format-Table Name,Length
+          # Static CRT (/MT): neither exe may import the dynamic
+          # VC++ runtime DLLs.
+          foreach ($exe in @("build/Release/omnimsg.exe", "build/Release/omnimsg-gui.exe")) {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+            if ($text -match "VCRUNTIME140|MSVCP140|UCRTBASE") { throw "$exe imports a dynamic CRT DLL (not /MT?)" }
+          }
+          Write-Host "CRT check OK: no dynamic VC++ runtime imports"
 
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item build/omnimsg.exe, omnimsg-gui.exe, README.md dist/
+          Copy-Item build/Release/omnimsg.exe, build/Release/omnimsg-gui.exe, README.md dist/
           Copy-Item "fltk-${env:FLTK_VERSION}/COPYING" dist/FLTK-LICENSE.txt
           Compress-Archive -Path dist/* `
             -DestinationPath "omnimsg-windows-x64-${env:TAG}.zip"
