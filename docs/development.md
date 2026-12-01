@@ -2718,3 +2718,36 @@ release (above) shipped the same X68000 package. Note the standing
 risk: another history rewrite in elf2x68k-sx would orphan the pin
 again; the failure mode is loud (the release x68000 job fails at
 checkout), never silent.
+
+## 2026-12-01 - NetBSD/x68k distribution, phase 1 preparation
+
+The user decided to also distribute a NetBSD/x68k build. Plan, in
+phases: (1) console build inside a prepared NetBSD guest on the
+Mac pix68k rig, LAN verification against the Mac/Windows builds,
+and a manually attached release asset; (2) the FLTK GUI on the
+same guest (pkgsrc fltk13); (3) only if the cadence ever justifies
+it, a self-hosted runner on the Mac. A GitHub-hosted build is not
+planned: there is no hosted NetBSD/m68k environment, the guest
+image is ~2 GB, and LAN verification needs pcap privileges.
+
+Source audit for NetBSD (no changes needed): the POSIX path is
+generic - iconv, getifaddrs, poll and BSD sockets are all in the
+NetBSD base system, and CMake links a separate iconv library only
+on macOS. Byte order is already covered by design and by the
+X68000 builds (byte-wise serialisation in net_serialize.h; m68k
+and 68000 are both big-endian). Two things to watch at the first
+native build: NetBSD's iconv() declares its input pointer as
+const char ** (glibc: char **), which may warn but should not
+error; and whether the base iconv accepts the "SHIFT_JIS" encoding
+name at run time (nickname/chat conversion check).
+
+Guest build (console, base cc only): netbsd/build_console.sh
+produces ./omnimsg-netbsd from src/omnimsg.c + src/omni_core.c.
+Verification checklist for the rig session, once the golden image
+(fixed IP, working write-back) is ready on the NetBSD side:
+build with the script; start it and confirm the peer list shows
+the Mac/Windows instances (presence both ways); chat both ways
+including a Japanese line (exercises iconv both directions);
+file offer + /get both ways with a checksum match; then package
+omnimsg-netbsd-x68k-<tag>.zip with a short README and attach it
+to the current release manually.
