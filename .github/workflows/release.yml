@@ -9,6 +9,9 @@
 #   omnimsg-ubuntu-x64-<tag>.zip       omnimsg + omnimsg-gui
 #   omnimsg-x68000-<tag>.zip           omnimsg.x (Human68k console)
 #                                      + omnimsg-sx.x (SX-Window)
+#                                      + README-x68000.txt (English)
+#                                      + README-x68000-ja.txt (Japanese,
+#                                        Shift_JIS in the ZIP)
 #
 # omnimsg-sx.x is built in the x68000 job by sx/build_sx.sh: it
 # fetches the elf2x68k-sx environment at a pinned ref, which in turn
@@ -274,27 +277,22 @@ jobs:
           bash sx/build_sx.sh
           ls -l omnimsg-sx.x
 
+      # The README texts live in packaging/x68000/ as UTF-8
+      # sources. In the ZIP, the English file is ASCII with
+      # CRLF line endings and the Japanese file is converted
+      # to Shift_JIS (CP932) with CRLF, so both can be read
+      # on the X68000 itself.
       - name: Package
         run: |
           mkdir dist
           cp omnimsg.x omnimsg-sx.x dist/
           cp .sxbuild/elf2x68k-sx/docs/SX-LICENSE.txt dist/
-          cat > dist/README-x68000.txt <<'EOF'
-          omnimsg for X68000
-
-          omnimsg.x - Human68k console version. Requires a TCP/IP
-          driver (TCPPACK inetd.x or hfsnet) resident; see README.md
-          and docs/protocol.md in the source repository for details.
-
-          omnimsg-sx.x - SX-Window version. Runs on SX-WINDOW
-          ver3.1; the same TCP/IP driver requirement applies.
-
-          The SX version is distributed free of charge under the included
-          SX-LICENSE.txt. Project source and build scripts are in the
-          source archive attached to this release. The SX wrapper
-          generator is available at the elf2x68k-sx commit pinned in
-          sx/build_sx.sh.
-          EOF
+          sed 's/$/\r/' packaging/x68000/README-x68000.txt \
+            > dist/README-x68000.txt
+          iconv -f UTF-8 -t CP932 \
+            packaging/x68000/README-x68000-ja.txt \
+            | sed 's/$/\r/' > dist/README-x68000-ja.txt
+          ls -l dist
           zip -r "omnimsg-x68000-${TAG}.zip" dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
