@@ -1,0 +1,5 @@
+// Application icon for the Windows GUI frontend.
+// The icon set lives in assets/ (source of truth: omnimsg.svg / omnimsg.ai);
+// assets/omnimsg.ico carries 19 sizes (16..256, 32bpp) so Explorer, the
+// taskbar and Alt-Tab all pick a native size.
+IDI_ICON1 ICON "assets/omnimsg.ico"

@@ -64,6 +64,8 @@ if (OMNI_GUI)
     target_link_libraries(omnimsg-gui omni_core ${omni_fltk_libraries})
     target_include_directories(omnimsg-gui PRIVATE ${FLTK_INCLUDE_DIR})
     if (WIN32)
+      # Embed the application icon (assets/omnimsg.ico) as the exe icon.
+      target_sources(omnimsg-gui PRIVATE omnimsg-gui.rc)
       target_link_libraries(omnimsg-gui ws2_32 iphlpapi comctl32)
     endif()
     if (APPLE)

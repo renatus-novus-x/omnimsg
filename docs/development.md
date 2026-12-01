@@ -1504,7 +1504,13 @@ empty), so the Windows GUI binary for the demo run was built
 directly: gui_fltk.cpp with the MinGW g++, omni_core.c and
 omni_demo.c with the MinGW gcc, linked statically against
 fltk-build-win's libfltk.a (-mwindows -static). The console
-binary builds through CMake as before.
+binary builds through CMake as before. Since the application
+icon was added (see the 2026-12-01 entry), this manual recipe
+also compiles the icon resource and adds it to the link:
+`x86_64-w64-mingw32-windres omnimsg-gui.rc -O coff -o
+omnimsg-gui.res.o`, run from the repo root so the
+`assets/omnimsg.ico` path inside the .rc resolves, with
+`omnimsg-gui.res.o` added to the GUI link line.
 
 ### Demo driver echoes its own lines (2026-11-30)
 
@@ -2504,3 +2510,40 @@ startguidemo action (backup
 mac-drive.sh.bak-demo-20261130). NSAppSleepDisabled
 was tried as a countermeasure and removed again -
 it was not the cause. No commit/push for this entry.
+
+## 2026-12-01: application icon set; embedded in the Windows GUI
+
+The user supplied a finished icon set (a retro CRT
+monitor in deep navy with two overlapping speech
+bubbles, cyan in front and blue behind, on a
+transparent background). It is now in the repo under
+`assets/`, mirroring the supplied layout:
+`assets/omnimsg.ico` (19 sizes, 16..256, 32bpp),
+`assets/omnimsg.svg`, `assets/omnimsg.ai`, and
+`assets/PNG/omnimsg-<size>.png` (20 sizes, 16..512).
+The copies are byte-identical to the supplied files
+(md5 checked).
+
+Windows GUI embedding: `omnimsg-gui.rc` at the repo
+root declares `IDI_ICON1 ICON "assets/omnimsg.ico"`,
+and CMakeLists.txt adds it to the omnimsg-gui target
+with target_sources on WIN32 only, so MSVC and MinGW
+CMake builds embed it as the executable icon. The
+manual MinGW recipe (see "Windows GUI cross build")
+gained the matching windres step: compile the .rc to
+a COFF object and add it to the link line.
+
+Verified in the Muse VM: the persistent MinGW
+windres compiles omnimsg-gui.rc cleanly, and objdump
+of the resulting object shows a .rsrc directory with
+RT_ICON (type 3, 19 entries, one per ICO size) and
+RT_GROUP_ICON (type 14). A Linux CMake configure +
+build is unaffected (console builds as before), and
+all nine host tests in AGENTS.md pass.
+
+Not verified: a full Windows GUI link with the icon
+embedded (there is no Windows FLTK build in this
+VM), and the icon's appearance in Explorer / the
+taskbar. Both are exercised by the CI windows build
+and on the user's PC. Left uncommitted at the user's
+direction.
