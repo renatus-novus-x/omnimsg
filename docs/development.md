@@ -2575,4 +2575,9 @@ the same windres step (2bde1b1), so the released GUI
 executable carries the icon too.
 
 Verified: all three per-push workflows pass with the
-GUI built, at 2bde1b1.
+GUI built, at 2bde1b1. A release-verify branch run
+then passed all four release build jobs, and v0.1.1
+was tagged and published from 2520bd8. The shipped
+Windows omnimsg-gui.exe was checked after the
+release: its .rsrc resource directory holds RT_ICON
+with 19 entries, one per size in omnimsg.ico.
