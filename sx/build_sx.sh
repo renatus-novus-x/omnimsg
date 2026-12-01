@@ -27,7 +27,7 @@
 set -e
 cd "$(dirname "$0")/.."
 OMNIROOT=$PWD
-SXREF=${SXREF:-90cbe9bdefc920e6d9b15c650b9ef01471fa25f6}
+SXREF=${SXREF:-e82033ac999868e5e5300574b862fede9e234b3e}
 SXREPO=${SXREPO:-https://github.com/renatus-novus-x/elf2x68k-sx.git}
 SXDIR=${SXDIR:-$OMNIROOT/.sxbuild/elf2x68k-sx}
 if [ ! -d "$SXDIR" ]; then
