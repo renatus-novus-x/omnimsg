@@ -85,7 +85,7 @@ jobs:
         run: |
           cmake -S "fltk-$env:FLTK_VERSION" -B fltk-build -G "Visual Studio 17 2022" -A x64 `
             -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install" `
-            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+            -DFLTK_MSVC_RUNTIME_DLL=OFF -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           cmake --build fltk-build --config Release -j
           cmake --install fltk-build --config Release
 
