@@ -21,6 +21,10 @@ on:
 # .tar.bz2 in about a second, so the extraction step uses CMake.
 # With that fixed, the VS-generator build itself is fast:
 # FLTK in ~80 s, then the console and GUI (icon .rc included).
+# Both FLTK and the app use the static MSVC runtime (/MT, via
+# CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded), matching the
+# release workflow, so the shipped binaries need no VC++
+# redistributable.
 
 env:
   FLTK_VERSION: "1.3.11"
@@ -58,7 +62,8 @@ jobs:
       timeout-minutes: 12
       run: |
         cmake -S "fltk-$env:FLTK_VERSION" -B fltk-build -G "Visual Studio 17 2022" -A x64 `
-          -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
+          -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install" `
+          -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
         cmake --build fltk-build --config Release -j
         cmake --install fltk-build --config Release
 
@@ -67,8 +72,17 @@ jobs:
       timeout-minutes: 10
       run: |
         cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-          -DCMAKE_PREFIX_PATH="$PWD/fltk-install"
+          -DCMAKE_PREFIX_PATH="$PWD/fltk-install" `
+          -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
         cmake --build build --config Release -j
         if (-not (Test-Path build/Release/omnimsg.exe)) { throw "omnimsg.exe missing" }
         if (-not (Test-Path build/Release/omnimsg-gui.exe)) { throw "omnimsg-gui.exe missing (FLTK not found?)" }
         Get-ChildItem build/Release/*.exe | Format-Table Name,Length
+        # Static CRT (/MT): neither exe may import the dynamic
+        # VC++ runtime DLLs, so the binaries run on a Windows
+        # installation without the redistributable installed.
+        foreach ($exe in @("build/Release/omnimsg.exe", "build/Release/omnimsg-gui.exe")) {
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+          if ($text -match "VCRUNTIME140|MSVCP140|UCRTBASE") { throw "$exe imports a dynamic CRT DLL (not /MT?)" }
+        }
+        Write-Host "CRT check OK: no dynamic VC++ runtime imports"
