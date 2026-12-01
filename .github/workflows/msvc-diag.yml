@@ -1,10 +1,12 @@
 name: msvc-diag
 
-# Diagnostic round 2: round 1 (run 46581395884) proved the hang is
-# in `tar -xjf` under pwsh on windows-2022, NOT in MSBuild:
-# download finished in <1 s, extraction never finished in 5 min.
-# Identify which tar pwsh resolves to, and test alternative
-# extractors in parallel jobs.
+# Diagnostic round 3 (probe): round 1 proved `tar -xjf` under pwsh
+# hangs (download <1 s, extraction >5 min, original run >27 min).
+# Round 2 proved pwsh resolves tar to C:\Windows\System32\tar.exe
+# (bsdtar/libarchive 3.8.9, whose --version feature list shows no
+# bzip2 library), while `cmake -E tar xjf` finishes in ~1 s and the
+# full MSVC build then succeeds. This probe pins the mechanism:
+# external bzip2 fallback? stdin wait? archive-specific content?
 
 on:
   push:
@@ -17,112 +19,62 @@ env:
   FLTK_SHA256: "ca2e144e5f89173cd094cc273940d56230b1bf613083a0792e6406dc191cd99f"
 
 jobs:
-  identify-tar:
-    name: identify-tar-and-system-tar-test
+  probe:
+    name: probe-bsdtar-bz2-mechanism
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-    - name: Which tar does pwsh resolve?
+    - name: External decompressor availability
       shell: pwsh
       run: |
-        Get-Command tar -All | Format-List Name,Source,Version
-        where.exe tar
-        tar --version
-        Write-Host "--- system32 tar version ---"
+        where.exe bzip2
+        Write-Host "bzip2 where exit=$LASTEXITCODE"
+        where.exe gzip
+        Write-Host "gzip where exit=$LASTEXITCODE"
         & "C:\Windows\System32\tar.exe" --version
-        Write-Host "--- git tar ---"
-        Test-Path "C:\Program Files\Git\usr\bin\tar.exe"
-        Write-Host "--- 7zip ---"
-        Test-Path "C:\Program Files\7-Zip\7z.exe"
-        Write-Host "--- cmake ---"
-        cmake --version
-    - name: Download FLTK
+    - name: Small self-made tar.bz2 with System32 tar
       shell: pwsh
       timeout-minutes: 3
       run: |
+        New-Item -ItemType Directory -Force probe-src | Out-Null
+        Set-Content probe-src/hello.txt "hello bsdtar"
+        & "C:\Program Files\7-Zip\7z.exe" a -ttar probe.tar probe-src | Out-Null
+        & "C:\Program Files\7-Zip\7z.exe" a -tbzip2 probe.tar.bz2 probe.tar | Out-Null
+        Get-Item probe.tar.bz2 | Format-List Name,Length
+        New-Item -ItemType Directory -Force probe-out | Out-Null
+        Write-Host "extract start $(Get-Date -Format o)"
+        & "C:\Windows\System32\tar.exe" -xjf probe.tar.bz2 -C probe-out
+        Write-Host "exit=$LASTEXITCODE extract end $(Get-Date -Format o)"
+        Get-ChildItem -Recurse probe-out | Format-Table FullName
+    - name: Download FLTK (with retry for HTTP 618)
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
         $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
-        curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
+        for ($i = 1; $i -le 5; $i++) {
+          curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
+          if ($LASTEXITCODE -eq 0) { break }
+          Write-Host "curl attempt $i failed exit=$LASTEXITCODE, retrying"
+          Start-Sleep -Seconds 10
+        }
         $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
         if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
         Write-Host "download ok"
-    - name: Extract with explicit System32 tar (verbose, timed)
+    - name: Look for links in the FLTK archive (7-Zip listing)
       shell: pwsh
-      timeout-minutes: 4
+      timeout-minutes: 3
       run: |
-        Write-Host "start $(Get-Date -Format o)"
-        & "C:\Windows\System32\tar.exe" -xjf "fltk-$env:FLTK_VERSION-source.tar.bz2"
-        Write-Host "exit=$LASTEXITCODE end $(Get-Date -Format o)"
-        Test-Path "fltk-$env:FLTK_VERSION/CMakeLists.txt"
-
-  cmake-tar:
-    name: extract-with-cmake-E-tar
-    runs-on: windows-2022
-    timeout-minutes: 15
-    steps:
-    - name: Download and extract with cmake -E tar
-      shell: pwsh
-      timeout-minutes: 6
+        & "C:\Program Files\7-Zip\7z.exe" x "fltk-$env:FLTK_VERSION-source.tar.bz2" -y | Out-Null
+        $listing = & "C:\Program Files\7-Zip\7z.exe" l -slt "fltk-$env:FLTK_VERSION-source.tar"
+        $listing | Select-String -Pattern "Link|Symbolic|Hard" | Select-Object -First 20
+        Write-Host "total entries:"
+        ($listing | Select-String -Pattern "^Path = ").Count
+        Remove-Item "fltk-$env:FLTK_VERSION-source.tar"
+    - name: System32 tar on FLTK with stdin from NUL (cmd)
+      shell: cmd
+      timeout-minutes: 3
       run: |
-        $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
-        curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
-        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
-        if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
-        Write-Host "extract start $(Get-Date -Format o)"
-        cmake -E tar xjf $archive
-        Write-Host "exit=$LASTEXITCODE extract end $(Get-Date -Format o)"
-        Test-Path "fltk-$env:FLTK_VERSION/CMakeLists.txt"
-
-  sevenzip-tar:
-    name: extract-with-7zip
-    runs-on: windows-2022
-    timeout-minutes: 15
-    steps:
-    - name: Download and extract with 7-Zip
-      shell: pwsh
-      timeout-minutes: 6
-      run: |
-        $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
-        curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
-        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
-        if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
-        Write-Host "extract start $(Get-Date -Format o)"
-        & "C:\Program Files\7-Zip\7z.exe" x $archive -y | Out-Null
-        & "C:\Program Files\7-Zip\7z.exe" x "fltk-$env:FLTK_VERSION-source.tar" -y | Out-Null
-        Write-Host "extract end $(Get-Date -Format o)"
-        Test-Path "fltk-$env:FLTK_VERSION/CMakeLists.txt"
-
-  msvc-full-cmake-tar:
-    name: msvc-full-build-cmake-tar-extraction
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v4
-    - name: Download and extract FLTK (cmake -E tar)
-      shell: pwsh
-      timeout-minutes: 6
-      run: |
-        $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
-        curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
-        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
-        if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
-        cmake -E tar xjf $archive
-        Test-Path "fltk-$env:FLTK_VERSION/CMakeLists.txt"
-    - name: Build FLTK (VS generator, original -j)
-      shell: pwsh
-      timeout-minutes: 12
-      run: |
-        Write-Host "fltk build start $(Get-Date -Format o)"
-        cmake -S "fltk-$env:FLTK_VERSION" -B fltk-build -G "Visual Studio 17 2022" -A x64 -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
-        cmake --build fltk-build --config Release -j
-        cmake --install fltk-build --config Release
-        Write-Host "fltk build end $(Get-Date -Format o)"
-    - name: Build omnimsg console+GUI (MSVC)
-      shell: pwsh
-      timeout-minutes: 10
-      run: |
-        cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="$PWD/fltk-install"
-        cmake --build build --config Release -j
-        Get-ChildItem build/Release | Format-Table Name,Length
-        if (-not (Test-Path build/Release/omnimsg.exe)) { throw "omnimsg.exe missing" }
-        if (-not (Test-Path build/Release/omnimsg-gui.exe)) { throw "omnimsg-gui.exe missing (FLTK not found?)" }
-        Write-Host "MSVC full build OK"
+        echo extract start %DATE% %TIME%
+        C:\Windows\System32\tar.exe -xjf fltk-%FLTK_VERSION%-source.tar.bz2 < NUL
+        echo exit=%ERRORLEVEL% extract end %DATE% %TIME%
+        if exist fltk-%FLTK_VERSION%\CMakeLists.txt (echo CMAKE_LISTS_PRESENT) else (echo CMAKE_LISTS_MISSING)
