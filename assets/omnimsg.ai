@@ -1,0 +1,310 @@
+%!PS-Adobe-3.0 EPSF-3.0
+%%Creator: Omni Messenger vector export (Adobe Illustrator 7 compatible)
+%%Title: (Omni Messenger B2-3 icon)
+%%BoundingBox: 0 0 512 512
+%%HiResBoundingBox: 0 0 512 512
+%%Pages: 1
+%%LanguageLevel: 3
+%%DocumentData: Clean7Bit
+%AI5_FileFormat 3
+%AI3_ColorUsage: Color
+%AI3_DocumentPreview: None
+%AI5_ArtSize: 512 512
+%AI5_RulerUnits: 2
+%AI5_NumLayers: 4
+%%EndComments
+%%BeginProlog
+80 dict begin
+/m {moveto} bind def
+/L {lineto} bind def
+/C {curveto} bind def
+/c {curveto} bind def
+/D {pop} bind def
+/Lb {10 {pop} repeat} bind def
+/Ln {pop} bind def
+/LB {} bind def
+/Xa {setrgbcolor} bind def
+/Bn {pop} bind def
+/Bd {pop pop pop} bind def
+/BD {cleartomark} bind def
+/omniGradient null def
+/Bb {/omniGradient null def} bind def
+/Bg {10 {pop} repeat /omniGradient exch def pop} bind def
+/BB {pop /omniGradient null def} bind def
+/f {
+  closepath
+  omniGradient null eq
+  { fill }
+  { gsave clip newpath omniShadings omniGradient get shfill grestore newpath }
+  ifelse
+} bind def
+/omniShadings <<
+(Stand) << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [256 94 256 32]
+   /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.37 0.64] /Encode [0 1 0 1 0 1]
+   /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.031373 0.062745 0.168627] /C1 [0.043137 0.082353 0.203922] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.043137 0.082353 0.203922] /C1 [0.090196 0.180392 0.364706] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.090196 0.180392 0.364706] /C1 [0.035294 0.07451 0.184314] /N 1 >>] >> >>
+(Cabinet) << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [256 478 256 75]
+   /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.14 0.36 0.76] /Encode [0 1 0 1 0 1 0 1]
+   /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.12549 0.333333 0.686275] /C1 [0.094118 0.207843 0.407843] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.094118 0.207843 0.407843] /C1 [0.07451 0.137255 0.282353] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.07451 0.137255 0.282353] /C1 [0.062745 0.113725 0.258824] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.062745 0.113725 0.258824] /C1 [0.035294 0.070588 0.176471] /N 1 >>] >> >>
+(Cabinet sheen) << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [89 446 423 446]
+   /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.22 0.47 0.7] /Encode [0 1 0 1 0 1 0 1]
+   /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.101961 0.215686 0.403922] /C1 [0.196078 0.482353 0.870588] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.196078 0.482353 0.870588] /C1 [0.341176 0.72549 1] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.341176 0.72549 1] /C1 [0.2 0.47451 0.870588] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.2 0.47451 0.870588] /C1 [0.101961 0.215686 0.403922] /N 1 >>] >> >>
+(Glass rim) << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [256 436 256 122]
+   /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.38 0.8 0.95] /Encode [0 1 0 1 0 1 0 1]
+   /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.027451 0.062745 0.145098] /C1 [0.043137 0.090196 0.188235] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.043137 0.090196 0.188235] /C1 [0.05098 0.145098 0.290196] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.05098 0.145098 0.290196] /C1 [0.094118 0.34902 0.631373] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.094118 0.34902 0.631373] /C1 [0.203922 0.501961 0.788235] /N 1 >>] >> >>
+(Glass) << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [256 429 256 127]
+   /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.17 0.47] /Encode [0 1 0 1 0 1]
+   /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.011765 0.054902 0.129412] /C1 [0.031373 0.109804 0.2] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.031373 0.109804 0.2] /C1 [0.035294 0.113725 0.203922] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.035294 0.113725 0.203922] /C1 [0.015686 0.062745 0.129412] /N 1 >>] >> >>
+(Glass sheen) << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [115 409 400 409]
+   /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.2 0.5 0.76] /Encode [0 1 0 1 0 1 0 1]
+   /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.035294 0.117647 0.211765] /C1 [0.07451 0.423529 0.654902] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.07451 0.423529 0.654902] /C1 [0.466667 0.847059 1] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.466667 0.847059 1] /C1 [0.098039 0.431373 0.658824] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.098039 0.431373 0.658824] /C1 [0.035294 0.117647 0.211765] /N 1 >>] >> >>
+(Reply) << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [278 384 390 233]
+   /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.43] /Encode [0 1 0 1]
+   /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.019608 0.737255 0.952941] /C1 [0.027451 0.615686 0.952941] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.027451 0.615686 0.952941] /C1 [0.035294 0.364706 0.905882] /N 1 >>] >> >>
+(Message) << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [140 339 291 184]
+   /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.27 0.62] /Encode [0 1 0 1 0 1]
+   /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.007843 0.956863 0.937255] /C1 [0.003922 0.894118 0.964706] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.003922 0.894118 0.964706] /C1 [0.011765 0.729412 0.960784] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.011765 0.729412 0.960784] /C1 [0.023529 0.596078 0.921569] /N 1 >>] >> >>
+>> def
+%%EndProlog
+%%BeginSetup
+8 Bn
+%AI5_BeginGradient: (Stand)
+(Stand) 0 4 Bd
+[
+0.968627 0.937255 0.831373 0 0.031373 0.062745 0.168627 2 50 0 %_Bs
+0.956863 0.917647 0.796078 0 0.043137 0.082353 0.203922 2 50 37 %_Bs
+0.909804 0.819608 0.635294 0 0.090196 0.180392 0.364706 2 50 64 %_Bs
+0.964706 0.92549 0.815686 0 0.035294 0.07451 0.184314 2 50 100 %_Bs
+BD
+%AI5_EndGradient
+%AI5_BeginGradient: (Cabinet)
+(Cabinet) 0 5 Bd
+[
+0.87451 0.666667 0.313725 0 0.12549 0.333333 0.686275 2 50 0 %_Bs
+0.905882 0.792157 0.592157 0 0.094118 0.207843 0.407843 2 50 14 %_Bs
+0.92549 0.862745 0.717647 0 0.07451 0.137255 0.282353 2 50 36 %_Bs
+0.937255 0.886275 0.741176 0 0.062745 0.113725 0.258824 2 50 76 %_Bs
+0.964706 0.929412 0.823529 0 0.035294 0.070588 0.176471 2 50 100 %_Bs
+BD
+%AI5_EndGradient
+%AI5_BeginGradient: (Cabinet sheen)
+(Cabinet sheen) 0 5 Bd
+[
+0.898039 0.784314 0.596078 0 0.101961 0.215686 0.403922 2 50 0 %_Bs
+0.803922 0.517647 0.129412 0 0.196078 0.482353 0.870588 2 50 22 %_Bs
+0.658824 0.27451 0 0 0.341176 0.72549 1 2 50 47 %_Bs
+0.8 0.52549 0.129412 0 0.2 0.47451 0.870588 2 50 70 %_Bs
+0.898039 0.784314 0.596078 0 0.101961 0.215686 0.403922 2 50 100 %_Bs
+BD
+%AI5_EndGradient
+%AI5_BeginGradient: (Glass rim)
+(Glass rim) 0 5 Bd
+[
+0.972549 0.937255 0.854902 0 0.027451 0.062745 0.145098 2 50 0 %_Bs
+0.956863 0.909804 0.811765 0 0.043137 0.090196 0.188235 2 50 38 %_Bs
+0.94902 0.854902 0.709804 0 0.05098 0.145098 0.290196 2 50 80 %_Bs
+0.905882 0.65098 0.368627 0 0.094118 0.34902 0.631373 2 50 95 %_Bs
+0.796078 0.498039 0.211765 0 0.203922 0.501961 0.788235 2 50 100 %_Bs
+BD
+%AI5_EndGradient
+%AI5_BeginGradient: (Glass)
+(Glass) 0 4 Bd
+[
+0.988235 0.945098 0.870588 0 0.011765 0.054902 0.129412 2 50 0 %_Bs
+0.968627 0.890196 0.8 0 0.031373 0.109804 0.2 2 50 17 %_Bs
+0.964706 0.886275 0.796078 0 0.035294 0.113725 0.203922 2 50 47 %_Bs
+0.984314 0.937255 0.870588 0 0.015686 0.062745 0.129412 2 50 100 %_Bs
+BD
+%AI5_EndGradient
+%AI5_BeginGradient: (Glass sheen)
+(Glass sheen) 0 5 Bd
+[
+0.964706 0.882353 0.788235 0 0.035294 0.117647 0.211765 2 50 0 %_Bs
+0.92549 0.576471 0.345098 0 0.07451 0.423529 0.654902 2 50 20 %_Bs
+0.533333 0.152941 0 0 0.466667 0.847059 1 2 50 50 %_Bs
+0.901961 0.568627 0.341176 0 0.098039 0.431373 0.658824 2 50 76 %_Bs
+0.964706 0.882353 0.788235 0 0.035294 0.117647 0.211765 2 50 100 %_Bs
+BD
+%AI5_EndGradient
+%AI5_BeginGradient: (Reply)
+(Reply) 0 3 Bd
+[
+0.980392 0.262745 0.047059 0 0.019608 0.737255 0.952941 2 50 0 %_Bs
+0.972549 0.384314 0.047059 0 0.027451 0.615686 0.952941 2 50 43 %_Bs
+0.964706 0.635294 0.094118 0 0.035294 0.364706 0.905882 2 50 100 %_Bs
+BD
+%AI5_EndGradient
+%AI5_BeginGradient: (Message)
+(Message) 0 4 Bd
+[
+0.992157 0.043137 0.062745 0 0.007843 0.956863 0.937255 2 50 0 %_Bs
+0.996078 0.105882 0.035294 0 0.003922 0.894118 0.964706 2 50 27 %_Bs
+0.988235 0.270588 0.039216 0 0.011765 0.729412 0.960784 2 50 62 %_Bs
+0.976471 0.403922 0.078431 0 0.023529 0.596078 0.921569 2 50 100 %_Bs
+BD
+%AI5_EndGradient
+%%EndSetup
+%%Page: 1 1
+%AI5_BeginLayer
+1 1 1 1 0 0 0 79 128 255 Lb
+(Stand) Ln
+0 D
+135 99 m
+376 99 L
+378 84 387 74 397 63 C
+403 56 406 49 404 42 C
+403 36 396 34 383 34 C
+129 34 L
+116 34 108 38 107 44 C
+105 52 111 60 117 67 C
+126 77 132 84 135 99 C
+Bb
+1 (Stand) 256 94 -90 62 1 0 0 1 0 0 Bg
+f
+0 BB
+LB
+%AI5_EndLayer--
+%AI5_BeginLayer
+1 1 1 1 0 0 0 79 128 255 Lb
+(Enclosure) Ln
+0 D
+256 478 m
+319 478 382 473 422 459 C
+451 449 464 428 469 390 C
+474 353 476 309 476 265 C
+476 204 470 155 457 123 C
+445 96 421 85 381 80 C
+347 76 300 74 256 74 C
+212 74 165 76 131 80 C
+91 85 67 96 55 123 C
+42 155 36 204 36 265 C
+36 309 38 353 43 390 C
+48 428 61 449 90 459 C
+130 473 193 478 256 478 C
+Bb
+1 (Cabinet) 256 478 -90 403 1 0 0 1 0 0 Bg
+f
+0 BB
+0 D
+78 453 m
+118 470 193 478 256 478 C
+319 478 394 470 434 453 C
+418 457 402 461 383 463 C
+344 468 299 470 256 470 C
+213 470 168 468 129 463 C
+110 461 94 457 78 453 C
+Bb
+1 (Cabinet sheen) 89 446 0 334 1 0 0 1 0 0 Bg
+f
+0 BB
+LB
+%AI5_EndLayer--
+%AI5_BeginLayer
+1 1 1 1 0 0 0 79 128 255 Lb
+(Display glass) Ln
+0 D
+256 436 m
+309 436 362 431 392 420 C
+421 409 428 388 433 355 C
+437 322 438 289 438 260 C
+438 218 434 185 426 161 C
+418 141 403 130 374 126 C
+337 120 291 118 256 118 C
+221 118 175 120 138 126 C
+109 130 94 141 86 161 C
+78 185 74 218 74 260 C
+74 289 75 322 79 355 C
+84 388 91 409 120 420 C
+150 431 203 436 256 436 C
+Bb
+1 (Glass rim) 256 436 -90 314 1 0 0 1 0 0 Bg
+f
+0 BB
+0 D
+256 431 m
+311 431 359 427 390 416 C
+417 406 423 386 428 354 C
+432 321 433 290 433 262 C
+433 223 429 187 422 165 C
+415 144 400 135 372 131 C
+337 126 291 124 256 124 C
+221 124 175 126 140 131 C
+112 135 97 144 90 165 C
+83 187 79 223 79 262 C
+79 290 80 321 84 354 C
+89 386 95 406 122 416 C
+153 427 201 431 256 431 C
+Bb
+1 (Glass) 256 429 -90 302 1 0 0 1 0 0 Bg
+f
+0 BB
+0 D
+115 403 m
+155 419 204 424 255 424 C
+309 424 366 418 401 403 C
+364 413 311 419 255 419 C
+202 419 150 413 115 403 C
+Bb
+1 (Glass sheen) 115 409 0 285 1 0 0 1 0 0 Bg
+f
+0 BB
+LB
+%AI5_EndLayer--
+%AI5_BeginLayer
+1 1 1 1 0 0 0 79 128 255 Lb
+(Chat bubbles) Ln
+0 D
+278 384 m
+353 384 L
+379 384 402 361 402 333 C
+402 302 L
+402 284 393 268 379 259 C
+389 225 L
+390 221 386 218 382 220 C
+342 249 L
+278 249 L
+250 249 229 271 229 298 C
+229 334 L
+229 362 251 384 278 384 C
+Bb
+1 (Reply) 278 384 -53.434864 188.00266 1 0 0 1 0 0 Bg
+f
+0 BB
+0 D
+168 347 m
+255 347 L
+292 347 321 319 321 283 C
+321 242 L
+321 206 292 180 258 180 C
+193 180 L
+149 150 L
+139 143 126 153 130 165 C
+136 192 L
+116 202 103 225 103 247 C
+103 282 L
+103 318 132 347 168 347 C
+0.027451 0.094118 0.180392 Xa
+f
+0 D
+168 338 m
+255 338 L
+287 338 311 314 311 283 C
+311 242 L
+311 213 287 189 258 189 C
+192 189 L
+145 158 L
+141 155 136 159 137 163 C
+146 197 L
+125 206 112 226 112 247 C
+112 282 L
+112 312 136 338 168 338 C
+Bb
+1 (Message) 140 339 -45.748922 216.393161 1 0 0 1 0 0 Bg
+f
+0 BB
+LB
+%AI5_EndLayer--
+%%PageTrailer
+showpage
+%%Trailer
+end
+%%EOF

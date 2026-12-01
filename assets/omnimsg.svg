@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Omni Messenger B2-3 Windows icon</title>
+  <defs>
+    <linearGradient id="stand" gradientUnits="userSpaceOnUse" x1="256" y1="418" x2="256" y2="480">
+      <stop offset="0" stop-color="#08102b"/>
+      <stop offset="0.37" stop-color="#0b1534"/>
+      <stop offset="0.64" stop-color="#172e5d"/>
+      <stop offset="1" stop-color="#09132f"/>
+    </linearGradient>
+    <linearGradient id="cabinet" gradientUnits="userSpaceOnUse" x1="256" y1="34" x2="256" y2="437">
+      <stop offset="0" stop-color="#2055af"/>
+      <stop offset="0.14" stop-color="#183568"/>
+      <stop offset="0.36" stop-color="#132348"/>
+      <stop offset="0.76" stop-color="#101d42"/>
+      <stop offset="1" stop-color="#09122d"/>
+    </linearGradient>
+    <linearGradient id="cabinet-sheen" gradientUnits="userSpaceOnUse" x1="89" y1="66" x2="423" y2="66">
+      <stop offset="0" stop-color="#1a3767"/>
+      <stop offset="0.22" stop-color="#327bde"/>
+      <stop offset="0.47" stop-color="#57b9ff"/>
+      <stop offset="0.7" stop-color="#3379de"/>
+      <stop offset="1" stop-color="#1a3767"/>
+    </linearGradient>
+    <linearGradient id="glass-rim" gradientUnits="userSpaceOnUse" x1="256" y1="76" x2="256" y2="390">
+      <stop offset="0" stop-color="#071025"/>
+      <stop offset="0.38" stop-color="#0b1730"/>
+      <stop offset="0.8" stop-color="#0d254a"/>
+      <stop offset="0.95" stop-color="#1859a1"/>
+      <stop offset="1" stop-color="#3480c9"/>
+    </linearGradient>
+    <linearGradient id="glass" gradientUnits="userSpaceOnUse" x1="256" y1="83" x2="256" y2="385">
+      <stop offset="0" stop-color="#030e21"/>
+      <stop offset="0.17" stop-color="#081c33"/>
+      <stop offset="0.47" stop-color="#091d34"/>
+      <stop offset="1" stop-color="#041021"/>
+    </linearGradient>
+    <linearGradient id="glass-sheen" gradientUnits="userSpaceOnUse" x1="115" y1="103" x2="400" y2="103">
+      <stop offset="0" stop-color="#091e36"/>
+      <stop offset="0.2" stop-color="#136ca7"/>
+      <stop offset="0.5" stop-color="#77d8ff"/>
+      <stop offset="0.76" stop-color="#196ea8"/>
+      <stop offset="1" stop-color="#091e36"/>
+    </linearGradient>
+    <linearGradient id="reply" gradientUnits="userSpaceOnUse" x1="278" y1="128" x2="390" y2="279">
+      <stop offset="0" stop-color="#05bcf3"/>
+      <stop offset="0.43" stop-color="#079df3"/>
+      <stop offset="1" stop-color="#095de7"/>
+    </linearGradient>
+    <linearGradient id="message" gradientUnits="userSpaceOnUse" x1="140" y1="173" x2="291" y2="328">
+      <stop offset="0" stop-color="#02f4ef"/>
+      <stop offset="0.27" stop-color="#01e4f6"/>
+      <stop offset="0.62" stop-color="#03baf5"/>
+      <stop offset="1" stop-color="#0698eb"/>
+    </linearGradient>
+  </defs>
+  <g id="stand" inkscape:groupmode="layer" inkscape:label="Stand">
+    <path id="pedestal" fill="url(#stand)" d="M 135 413 H 376 C 378 428 387 438 397 449 C 403 456 406 463 404 470 C 403 476 396 478 383 478 H 129 C 116 478 108 474 107 468 C 105 460 111 452 117 445 C 126 435 132 428 135 413 Z"/>
+  </g>
+  <g id="enclosure" inkscape:groupmode="layer" inkscape:label="Enclosure">
+    <path id="enclosure" fill="url(#cabinet)" d="M 256 34 C 319 34 382 39 422 53 C 451 63 464 84 469 122 C 474 159 476 203 476 247 C 476 308 470 357 457 389 C 445 416 421 427 381 432 C 347 436 300 438 256 438 C 212 438 165 436 131 432 C 91 427 67 416 55 389 C 42 357 36 308 36 247 C 36 203 38 159 43 122 C 48 84 61 63 90 53 C 130 39 193 34 256 34 Z"/>
+    <path id="enclosure-highlight" fill="url(#cabinet-sheen)" d="M 78 59 C 118 42 193 34 256 34 C 319 34 394 42 434 59 C 418 55 402 51 383 49 C 344 44 299 42 256 42 C 213 42 168 44 129 49 C 110 51 94 55 78 59 Z"/>
+  </g>
+  <g id="display-glass" inkscape:groupmode="layer" inkscape:label="Display glass">
+    <path id="screen-rim" fill="url(#glass-rim)" d="M 256 76 C 309 76 362 81 392 92 C 421 103 428 124 433 157 C 437 190 438 223 438 252 C 438 294 434 327 426 351 C 418 371 403 382 374 386 C 337 392 291 394 256 394 C 221 394 175 392 138 386 C 109 382 94 371 86 351 C 78 327 74 294 74 252 C 74 223 75 190 79 157 C 84 124 91 103 120 92 C 150 81 203 76 256 76 Z"/>
+    <path id="screen" fill="url(#glass)" d="M 256 81 C 311 81 359 85 390 96 C 417 106 423 126 428 158 C 432 191 433 222 433 250 C 433 289 429 325 422 347 C 415 368 400 377 372 381 C 337 386 291 388 256 388 C 221 388 175 386 140 381 C 112 377 97 368 90 347 C 83 325 79 289 79 250 C 79 222 80 191 84 158 C 89 126 95 106 122 96 C 153 85 201 81 256 81 Z"/>
+    <path id="glass-reflection" fill="url(#glass-sheen)" d="M 115 109 C 155 93 204 88 255 88 C 309 88 366 94 401 109 C 364 99 311 93 255 93 C 202 93 150 99 115 109 Z"/>
+  </g>
+  <g id="chat-bubbles" inkscape:groupmode="layer" inkscape:label="Chat bubbles">
+    <path id="reply-bubble" fill="url(#reply)" d="M 278 128 H 353 C 379 128 402 151 402 179 V 210 C 402 228 393 244 379 253 L 389 287 C 390 291 386 294 382 292 L 342 263 H 278 C 250 263 229 241 229 214 V 178 C 229 150 251 128 278 128 Z"/>
+    <path id="bubble-separator" fill="#07182e" d="M 168 165 H 255 C 292 165 321 193 321 229 V 270 C 321 306 292 332 258 332 H 193 L 149 362 C 139 369 126 359 130 347 L 136 320 C 116 310 103 287 103 265 V 230 C 103 194 132 165 168 165 Z"/>
+    <path id="message-bubble" fill="url(#message)" d="M 168 174 H 255 C 287 174 311 198 311 229 V 270 C 311 299 287 323 258 323 H 192 L 145 354 C 141 357 136 353 137 349 L 146 315 C 125 306 112 286 112 265 V 230 C 112 200 136 174 168 174 Z"/>
+  </g>
+</svg>
