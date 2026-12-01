@@ -2611,6 +2611,16 @@ Verified locally: the packaging conversion was run by hand;
 the English output is pure ASCII with CRLF only, the
 Japanese output decodes as CP932 with CRLF only and
 round-trips to the source text, and release.yml parses as
-YAML. The full release packaging is verified by the
-release-verify run before tagging (see the release entry
-that follows).
+YAML.
+
+Release verification: a release-verify branch run passed
+all four build jobs, and its X68000 artifact was downloaded
+and checked - the ZIP holds both READMEs at the converted
+sizes (English 4,276 bytes, Japanese 4,329 bytes). v0.1.2
+was then tagged from 8eab65b and published; the shipped
+omnimsg-x68000-v0.1.2.zip was downloaded from the Release
+and checked again: omnimsg.x (107,104 bytes), omnimsg-sx.x
+(108,848 bytes), SX-LICENSE.txt, README-x68000.txt (ASCII,
+CRLF only) and README-x68000-ja.txt (CP932, CRLF only),
+both READMEs carrying the full text including the
+CONFIG.SYS PROCESS line and the reverse-fetch notes.
