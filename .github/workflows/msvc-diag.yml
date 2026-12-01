@@ -1,12 +1,11 @@
 name: msvc-diag
 
-# Diagnostic round 3 (probe): round 1 proved `tar -xjf` under pwsh
-# hangs (download <1 s, extraction >5 min, original run >27 min).
-# Round 2 proved pwsh resolves tar to C:\Windows\System32\tar.exe
-# (bsdtar/libarchive 3.8.9, whose --version feature list shows no
-# bzip2 library), while `cmake -E tar xjf` finishes in ~1 s and the
-# full MSVC build then succeeds. This probe pins the mechanism:
-# external bzip2 fallback? stdin wait? archive-specific content?
+# Diagnostic round 4 (bisect): round 3 showed System32 bsdtar
+# extracts a small self-made .tar.bz2 in 0.16 s, but stalls on the
+# FLTK tarball (1,528 entries) even with stdin from NUL.
+# Run bsdtar verbose to see the exact entry it stalls on, and test
+# bsdtar on the pre-decompressed .tar to separate decompression
+# from file-entry handling.
 
 on:
   push:
@@ -19,34 +18,12 @@ env:
   FLTK_SHA256: "ca2e144e5f89173cd094cc273940d56230b1bf613083a0792e6406dc191cd99f"
 
 jobs:
-  probe:
-    name: probe-bsdtar-bz2-mechanism
+  verbose-bz2:
+    name: bsdtar-verbose-on-tar-bz2
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
-    - name: External decompressor availability
-      shell: pwsh
-      run: |
-        where.exe bzip2
-        Write-Host "bzip2 where exit=$LASTEXITCODE"
-        where.exe gzip
-        Write-Host "gzip where exit=$LASTEXITCODE"
-        & "C:\Windows\System32\tar.exe" --version
-    - name: Small self-made tar.bz2 with System32 tar
-      shell: pwsh
-      timeout-minutes: 3
-      run: |
-        New-Item -ItemType Directory -Force probe-src | Out-Null
-        Set-Content probe-src/hello.txt "hello bsdtar"
-        & "C:\Program Files\7-Zip\7z.exe" a -ttar probe.tar probe-src | Out-Null
-        & "C:\Program Files\7-Zip\7z.exe" a -tbzip2 probe.tar.bz2 probe.tar | Out-Null
-        Get-Item probe.tar.bz2 | Format-List Name,Length
-        New-Item -ItemType Directory -Force probe-out | Out-Null
-        Write-Host "extract start $(Get-Date -Format o)"
-        & "C:\Windows\System32\tar.exe" -xjf probe.tar.bz2 -C probe-out
-        Write-Host "exit=$LASTEXITCODE extract end $(Get-Date -Format o)"
-        Get-ChildItem -Recurse probe-out | Format-Table FullName
-    - name: Download FLTK (with retry for HTTP 618)
+    - name: Download FLTK (retry)
       shell: pwsh
       timeout-minutes: 5
       run: |
@@ -54,27 +31,40 @@ jobs:
         for ($i = 1; $i -le 5; $i++) {
           curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
           if ($LASTEXITCODE -eq 0) { break }
-          Write-Host "curl attempt $i failed exit=$LASTEXITCODE, retrying"
           Start-Sleep -Seconds 10
         }
         $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
         if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
         Write-Host "download ok"
-    - name: Look for links in the FLTK archive (7-Zip listing)
+    - name: bsdtar verbose extract (watch stall point)
       shell: pwsh
-      timeout-minutes: 3
+      timeout-minutes: 2
       run: |
-        & "C:\Program Files\7-Zip\7z.exe" x "fltk-$env:FLTK_VERSION-source.tar.bz2" -y | Out-Null
-        $listing = & "C:\Program Files\7-Zip\7z.exe" l -slt "fltk-$env:FLTK_VERSION-source.tar"
-        $listing | Select-String -Pattern "Link|Symbolic|Hard" | Select-Object -First 20
-        Write-Host "total entries:"
-        ($listing | Select-String -Pattern "^Path = ").Count
-        Remove-Item "fltk-$env:FLTK_VERSION-source.tar"
-    - name: System32 tar on FLTK with stdin from NUL (cmd)
-      shell: cmd
-      timeout-minutes: 3
+        & "C:\Windows\System32\tar.exe" -xvjf "fltk-$env:FLTK_VERSION-source.tar.bz2"
+        Write-Host "exit=$LASTEXITCODE"
+
+  plain-tar:
+    name: bsdtar-verbose-on-plain-tar
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+    - name: Download and decompress with 7-Zip
+      shell: pwsh
+      timeout-minutes: 5
       run: |
-        echo extract start %DATE% %TIME%
-        C:\Windows\System32\tar.exe -xjf fltk-%FLTK_VERSION%-source.tar.bz2 < NUL
-        echo exit=%ERRORLEVEL% extract end %DATE% %TIME%
-        if exist fltk-%FLTK_VERSION%\CMakeLists.txt (echo CMAKE_LISTS_PRESENT) else (echo CMAKE_LISTS_MISSING)
+        $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
+        for ($i = 1; $i -le 5; $i++) {
+          curl.exe --fail --show-error --silent --location --proto "=https" --output $archive $env:FLTK_URL
+          if ($LASTEXITCODE -eq 0) { break }
+          Start-Sleep -Seconds 10
+        }
+        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
+        & "C:\Program Files\7-Zip\7z.exe" x $archive -y | Out-Null
+        Get-Item "fltk-$env:FLTK_VERSION-source.tar" | Format-List Name,Length
+    - name: bsdtar verbose extract of plain tar (watch stall point)
+      shell: pwsh
+      timeout-minutes: 2
+      run: |
+        & "C:\Windows\System32\tar.exe" -xvf "fltk-$env:FLTK_VERSION-source.tar"
+        Write-Host "exit=$LASTEXITCODE"
