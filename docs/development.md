@@ -2666,3 +2666,55 @@ release.yml is unchanged: its Windows job runs inside
 MSYS2 (GNU tar), so it was never affected, and whether
 the released Windows binaries should also switch from
 MinGW to MSVC builds is a separate decision.
+
+## 2026-12-01 (later) - Release Windows build moves to MSVC with the static runtime (v0.1.3)
+
+At the user's direction, the release workflow's Windows job now uses
+the same MSVC route as the per-push windows workflow (Visual Studio
+2022 generator, FLTK extracted with `cmake -E tar`), replacing the
+MSYS2/MinGW job with its manual GUI recipe. Both FLTK and the app
+link the static MSVC runtime (/MT), so the shipped binaries keep the
+MinGW builds' property of running without a VC++ redistributable
+installed. Two details mattered:
+
+- FLTK 1.3.11's CMake ignores a plain CMAKE_MSVC_RUNTIME_LIBRARY
+  request: CMake/options.cmake sets the variable itself from its own
+  FLTK_MSVC_RUNTIME_DLL option (default ON, i.e. /MD). The FLTK
+  configure therefore passes -DFLTK_MSVC_RUNTIME_DLL=OFF; without it
+  the GUI link fails with __imp_* unresolved externals against the
+  /MT app objects (first /MT attempt, run 46586157533).
+- Both workflows now verify the result in-job: neither exe may
+  contain a VCRUNTIME140 / MSVCP140 / UCRTBASE import.
+
+Verified end to end: the per-push windows run 46586473046 passed
+with the CRT check; a release rehearsal (release-verify/msvc-mt,
+run 46586756510) passed all four build jobs and its Windows artifact
+was inspected offline (imports limited to Windows system DLLs;
+RT_ICON with 19 entries). v0.1.3 was tagged at 5b8d95c and release
+run 46587158170 then failed only in the x68000 job for an unrelated
+reason (next entry), so the tag was moved to c9182b2 and re-run:
+release run 46588710766 succeeded in all five jobs and v0.1.3 was
+published. Post-release check of omnimsg-windows-x64-v0.1.3.zip:
+omnimsg.exe 199,168 bytes and omnimsg-gui.exe 687,616 bytes (the
+MinGW GUI binary was 1,717,317 bytes), imports limited to system
+DLLs, RT_ICON 19 entries. The documented local MinGW cross-build
+recipe above remains available for local builds; the release no
+longer uses it.
+
+## 2026-12-01 (later) - SXREF repinned after the elf2x68k-sx history rewrite
+
+The first v0.1.3 release run failed in the x68000 job with
+"fatal: unable to read tree (00e597e...)": the elf2x68k-sx history
+was rewritten on 2026-12-01 (a documentation cleanup in that
+repository, force-pushed; the tip tree is unchanged), which orphaned
+the commit sx/build_sx.sh pinned as SXREF, so a fresh clone could no
+longer check it out. SXREF now pins the rewritten history's head,
+90cbe9bdefc920e6d9b15c650b9ef01471fa25f6, whose tree still carries
+the fetch-at-build flow (samples/fetch_sxlib.sh, build_glue.sh).
+A rehearsal (release-verify/msvc-mt2, run 46588115660) passed all
+four jobs with omnimsg.x byte-size-identical to v0.1.2 (107,104
+bytes) and omnimsg-sx.x at 108,952 bytes, and the re-tagged v0.1.3
+release (above) shipped the same X68000 package. Note the standing
+risk: another history rewrite in elf2x68k-sx would orphan the pin
+again; the failure mode is loud (the release x68000 job fails at
+checkout), never silent.
