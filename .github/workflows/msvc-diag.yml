@@ -1,0 +1,139 @@
+name: msvc-diag
+
+# Diagnostic only: find why the MSVC FLTK build hung in run
+# 46563853922 (step produced no output for ~27 minutes).
+# Split steps, verbose download/extract, per-step timeouts,
+# three generator/parallelism variants in parallel jobs.
+
+on:
+  push:
+    branches: [ msvc-diag ]
+  workflow_dispatch:
+
+env:
+  FLTK_VERSION: "1.3.11"
+  FLTK_URL: "https://github.com/fltk/fltk/releases/download/release-1.3.11/fltk-1.3.11-source.tar.bz2"
+  FLTK_SHA256: "ca2e144e5f89173cd094cc273940d56230b1bf613083a0792e6406dc191cd99f"
+
+jobs:
+  vs-orig:
+    name: vs-generator-j-unbounded
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v4
+    - name: Download FLTK (verbose, timed)
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        Write-Host "stage=download start $(Get-Date -Format o)"
+        $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
+        curl.exe --fail --show-error --location --proto "=https" --connect-timeout 30 --max-time 240 --output $archive $env:FLTK_URL
+        Write-Host "curl exit=$LASTEXITCODE"
+        Get-Item $archive | Format-List Name,Length
+        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
+        Write-Host "stage=download ok $(Get-Date -Format o)"
+    - name: Extract FLTK (timed)
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        Write-Host "stage=extract start $(Get-Date -Format o)"
+        tar -xjf "fltk-$env:FLTK_VERSION-source.tar.bz2"
+        Write-Host "tar exit=$LASTEXITCODE"
+        Test-Path "fltk-$env:FLTK_VERSION/CMakeLists.txt"
+        Write-Host "stage=extract ok $(Get-Date -Format o)"
+    - name: Configure FLTK (VS generator, timed)
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        Write-Host "stage=configure start $(Get-Date -Format o)"
+        cmake -S "fltk-$env:FLTK_VERSION" -B fltk-build -G "Visual Studio 17 2022" -A x64 -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
+        Write-Host "cmake configure exit=$LASTEXITCODE"
+        Write-Host "stage=configure ok $(Get-Date -Format o)"
+    - name: Build FLTK (VS generator, -j unbounded, timed)
+      shell: pwsh
+      timeout-minutes: 10
+      run: |
+        Write-Host "stage=build start $(Get-Date -Format o)"
+        cmake --build fltk-build --config Release -j
+        Write-Host "cmake build exit=$LASTEXITCODE"
+        Write-Host "stage=build ok $(Get-Date -Format o)"
+        cmake --install fltk-build --config Release
+
+  vs-noreuse:
+    name: vs-generator-m2-nodereuse-off
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v4
+    - name: Download and extract FLTK
+      shell: pwsh
+      timeout-minutes: 6
+      run: |
+        $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
+        curl.exe --fail --show-error --silent --location --proto "=https" --connect-timeout 30 --max-time 240 --output $archive $env:FLTK_URL
+        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
+        tar -xjf $archive
+        Test-Path "fltk-$env:FLTK_VERSION/CMakeLists.txt"
+    - name: Configure FLTK (VS generator)
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        cmake -S "fltk-$env:FLTK_VERSION" -B fltk-build -G "Visual Studio 17 2022" -A x64 -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
+    - name: Build FLTK (parallel 2, node reuse off)
+      shell: pwsh
+      timeout-minutes: 10
+      run: |
+        Write-Host "stage=build start $(Get-Date -Format o)"
+        cmake --build fltk-build --config Release --parallel 2 -- /nr:false
+        Write-Host "stage=build ok $(Get-Date -Format o)"
+        cmake --install fltk-build --config Release
+    - name: Build omnimsg console+GUI (MSVC, VS generator)
+      shell: pwsh
+      timeout-minutes: 10
+      run: |
+        cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="$PWD/fltk-install"
+        cmake --build build --config Release --parallel 2 -- /nr:false
+        Get-ChildItem build/Release | Format-Table Name,Length
+        if (-not (Test-Path build/Release/omnimsg.exe)) { throw "omnimsg.exe missing" }
+        if (-not (Test-Path build/Release/omnimsg-gui.exe)) { throw "omnimsg-gui.exe missing (FLTK not found?)" }
+
+  ninja-msvc:
+    name: ninja-msvc-cl
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      with:
+        arch: x64
+    - name: Download and extract FLTK
+      shell: pwsh
+      timeout-minutes: 6
+      run: |
+        $archive = "fltk-$env:FLTK_VERSION-source.tar.bz2"
+        curl.exe --fail --show-error --silent --location --proto "=https" --connect-timeout 30 --max-time 240 --output $archive $env:FLTK_URL
+        $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne $env:FLTK_SHA256) { throw "SHA mismatch $hash" }
+        tar -xjf $archive
+        Test-Path "fltk-$env:FLTK_VERSION/CMakeLists.txt"
+    - name: Build FLTK (Ninja + cl)
+      shell: pwsh
+      timeout-minutes: 10
+      run: |
+        Write-Host "stage=fltk start $(Get-Date -Format o)"
+        cmake -S "fltk-$env:FLTK_VERSION" -B fltk-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLTK_BUILD_TEST=OFF -DCMAKE_INSTALL_PREFIX="$PWD/fltk-install"
+        cmake --build fltk-build -j
+        cmake --install fltk-build
+        Write-Host "stage=fltk ok $(Get-Date -Format o)"
+    - name: Build omnimsg console+GUI (Ninja + cl)
+      shell: pwsh
+      timeout-minutes: 10
+      run: |
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/fltk-install"
+        cmake --build build -j
+        Get-ChildItem build | Format-Table Name,Length
+        if (-not (Test-Path build/omnimsg.exe)) { throw "omnimsg.exe missing" }
+        if (-not (Test-Path build/omnimsg-gui.exe)) { throw "omnimsg-gui.exe missing (FLTK not found?)" }
