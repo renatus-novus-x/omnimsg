@@ -2541,9 +2541,38 @@ RT_GROUP_ICON (type 14). A Linux CMake configure +
 build is unaffected (console builds as before), and
 all nine host tests in AGENTS.md pass.
 
-Not verified: a full Windows GUI link with the icon
-embedded (there is no Windows FLTK build in this
-VM), and the icon's appearance in Explorer / the
-taskbar. Both are exercised by the CI windows build
-and on the user's PC. Left uncommitted at the user's
-direction.
+Not verified at the time of writing: a full Windows
+GUI link with the icon embedded (there is no Windows
+FLTK build in this VM), and the icon's appearance in
+Explorer / the taskbar.
+
+Follow-up (2026-12-01): the icon set, the embedding
+and the README headings were committed and pushed
+(15f43bb, 8e3db9f, 207cdb8). The CI windows workflow
+now links the GUI with the icon resource on every
+push (see the next entry), so the link itself is
+verified; the icon's appearance in Explorer / the
+taskbar is still unverified.
+
+## 2026-12-01: CI builds the GUI on all desktop platforms
+
+The per-push workflows (windows, macos, ubuntu) now
+provision FLTK 1.3.11 from the same SHA-256-verified
+upstream archive as release.yml and build both the
+console and the GUI frontend, failing the job if the
+GUI binary is missing. Before this change they built
+the console only, because no FLTK was installed on
+the runners.
+
+Windows uses the MSYS2/MinGW route of release.yml
+and of the documented local recipe: an MSVC build of
+FLTK was tried first, but its build step did not
+finish on the runner (cancelled after about 30
+minutes), so the workflow was switched to the proven
+route. Its GUI step embeds the application icon with
+windres, and release.yml's Windows GUI recipe gained
+the same windres step (2bde1b1), so the released GUI
+executable carries the icon too.
+
+Verified: all three per-push workflows pass with the
+GUI built, at 2bde1b1.
