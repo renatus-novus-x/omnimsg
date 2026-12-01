@@ -5,11 +5,13 @@
 # sockets, so their script does not link it).
 #
 # The elf2x68k-sx environment is fetched at a pinned ref when it is
-# not already present, and its SX glue library (libsxglue.a) is
-# generated from SXLIB.L during the build: elf2x68k-sx's own fetch
-# flow (samples/build_glue.sh) downloads SXLIB.L from the public
-# X68000 LIBRARY archive and verifies its SHA-256 checksum. No
-# SXLIB.L-derived file is stored in either repository.
+# not already present, and the development kit's files are fetched
+# during the build, never stored in either repository: the kit
+# headers and skeleton sources via elf2x68k-sx's
+# samples/fetch_sources.sh, and the SX glue library (libsxglue.a)
+# generated from SXLIB.L via samples/build_glue.sh. Both flows
+# download from the public X68000 LIBRARY archive and verify
+# SHA-256 checksums.
 #
 # Requirements:
 #   - m68k-xelf-gcc in PATH (public elf2x68k tarball)
@@ -27,7 +29,7 @@
 set -e
 cd "$(dirname "$0")/.."
 OMNIROOT=$PWD
-SXREF=${SXREF:-e82033ac999868e5e5300574b862fede9e234b3e}
+SXREF=${SXREF:-65e3c31dd2a3e12b01ac73c594a8b6806c4b5d22}
 SXREPO=${SXREPO:-https://github.com/renatus-novus-x/elf2x68k-sx.git}
 SXDIR=${SXDIR:-$OMNIROOT/.sxbuild/elf2x68k-sx}
 if [ ! -d "$SXDIR" ]; then
@@ -50,6 +52,12 @@ if old_path in source:
         encoding="utf-8",
     )
 PY
+fi
+# The kit headers (include/) and skeleton sources are no longer
+# bundled in elf2x68k-sx; fetch them (idempotent, SHA-256 checked)
+# before compiling against -Iinclude.
+if [ ! -f "$SXDIR/include/sxcall.h" ]; then
+  (cd "$SXDIR" && bash samples/fetch_sources.sh)
 fi
 if [ ! -f "$SXDIR/libsxglue.a" ]; then
   (cd "$SXDIR" && bash samples/build_glue.sh)
