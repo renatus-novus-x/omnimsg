@@ -4,8 +4,7 @@
 [![macos](https://github.com/renatus-novus-x/omnimsg/workflows/macos/badge.svg)](https://github.com/renatus-novus-x/omnimsg/actions?query=workflow%3Amacos)
 [![ubuntu](https://github.com/renatus-novus-x/omnimsg/workflows/ubuntu/badge.svg)](https://github.com/renatus-novus-x/omnimsg/actions?query=workflow%3Aubuntu)
 
-Omni Messenger
-===========
+# <img src="assets/PNG/omnimsg-256x256.png" width="48" align="middle" alt="omnimsg icon"> Omni Messenger
 
 Omni Messenger (omnimsg): a minimal, serverless, cross-platform LAN messenger.
 
