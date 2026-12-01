@@ -301,6 +301,41 @@ static inline int sock_recv_all(sock_t s, void *buf, int len) {
    boundary when it does not fit. */
 
 #if !defined(_WIN32) && !defined(__human68k__)
+/* Length in bytes of the UTF-8 character starting at s, with
+   `remaining` bytes left in the input. Continuation bytes are
+   validated: a lead byte not followed by proper continuation
+   bytes counts as a 1-byte character, so each stray byte is
+   replaced by a single '?' and the bytes after it are examined
+   on their own. A truncated character at the end of the input
+   counts as one character covering all remaining bytes. */
+static inline int utf8_char_len(const char *s, size_t remaining) {
+  unsigned char c = (unsigned char)s[0];
+  int len;
+  int i;
+
+  if (c < 0x80) {
+    return 1;
+  }
+  if (c >= 0xF0) {
+    len = 4;
+  } else if (c >= 0xE0) {
+    len = 3;
+  } else if (c >= 0xC0) {
+    len = 2;
+  } else {
+    return 1; /* continuation byte in lead position */
+  }
+  if ((size_t)len > remaining) {
+    return (int)remaining;
+  }
+  for (i = 1; i < len; i++) {
+    if (((unsigned char)s[i] & 0xC0) != 0x80) {
+      return 1;
+    }
+  }
+  return len;
+}
+
 static inline int text_convert_iconv(const char *from_enc, const char *to_enc,
                                      int from_is_utf8,
                                      const char *in, char *out, int out_size) {
@@ -333,39 +368,74 @@ static inline int text_convert_iconv(const char *from_enc, const char *to_enc,
   outp = out;
   out_left = (size_t)out_size - 1;
 
+  /* Convert one character at a time, so that the '?'
+     substitution is a property of this code and not of the
+     libc iconv. A single streaming conversion cannot
+     guarantee it: implementations disagree on how a
+     character the target encoding cannot represent is
+     reported. glibc stops with EILSEQ and leaves the input
+     pointer on the character. NetBSD's Citrus iconv instead
+     substitutes the geta mark (U+3013) itself and returns
+     success, reporting the substitution only in the return
+     value - the count of non-reversible conversions
+     (measured on NetBSD 11.1: converting U+1F600 to
+     Shift_JIS returns 1 and produces the geta bytes).
+     Here the character boundaries come from our own length
+     functions, each character is converted in isolation,
+     and a character counts as converted only when iconv
+     reports zero non-reversible conversions and consumes
+     the whole character. Anything else - an error return,
+     a nonzero conversion count, or input left over -
+     discards whatever the converter produced for that
+     character and emits one '?'. Skipping byte by byte
+     instead would print one '?' per byte of a multi-byte
+     character. */
   while (in_left > 0) {
-    size_t r = iconv(cd, &inp, &in_left, &outp, &out_left);
-    if (r != (size_t)-1) {
-      break;
+    int clen;
+    char *cin;
+    size_t cin_left;
+    char *cout;
+    size_t cout_left;
+    size_t r;
+
+    if (from_is_utf8) {
+      clen = utf8_char_len(inp, in_left);
+    } else {
+      clen = sjis_char_len(inp);
     }
-    if (errno == E2BIG) {
-      break; /* output buffer full: truncate here */
+    if (clen < 1) {
+      clen = 1;
     }
-    /* EILSEQ (character not representable) or EINVAL (incomplete
-       character at the end of the input): emit one '?' for the
-       whole character, skip it, and reset the converter state.
-       Skipping byte by byte instead would print one '?' per
-       byte of a multi-byte character. */
-    if (out_left == 0) {
-      break;
+    if ((size_t)clen > in_left) {
+      clen = (int)in_left;
     }
-    *outp++ = '?';
-    out_left--;
-    {
-      int skip;
-      if (from_is_utf8) {
-        unsigned char c = (unsigned char)*inp;
-        skip = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
-      } else {
-        skip = sjis_char_len(inp);
+
+    cin = inp;
+    cin_left = (size_t)clen;
+    cout = outp;
+    cout_left = out_left;
+    r = iconv(cd, &cin, &cin_left, &cout, &cout_left);
+    if (r == 0 && cin_left == 0) {
+      /* Whole character converted reversibly: keep its
+         output. (r > 0 means the converter substituted
+         something it could not represent; see above.) */
+      outp = cout;
+      out_left = cout_left;
+    } else if (r == (size_t)-1 && errno == E2BIG) {
+      break; /* does not fit: truncate at this boundary */
+    } else {
+      /* Not representable, or invalid: emit one '?'. The
+         partial output above is dropped by not advancing
+         outp / out_left. */
+      if (out_left == 0) {
+        break;
       }
-      if ((size_t)skip > in_left) {
-        skip = (int)in_left;
-      }
-      inp += skip;
-      in_left -= (size_t)skip;
+      *outp++ = '?';
+      out_left--;
+      (void)iconv(cd, NULL, NULL, NULL, NULL); /* reset state */
     }
-    (void)iconv(cd, NULL, NULL, NULL, NULL);
+    inp += clen;
+    in_left -= (size_t)clen;
   }
   iconv_close(cd);
   *outp = '\0';
