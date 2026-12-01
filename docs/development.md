@@ -2624,3 +2624,45 @@ and checked again: omnimsg.x (107,104 bytes), omnimsg-sx.x
 CRLF only) and README-x68000-ja.txt (CP932, CRLF only),
 both READMEs carrying the full text including the
 CONFIG.SYS PROCESS line and the reverse-fetch notes.
+
+## 2026-12-01: the MSVC FLTK "hang" was the runner's tar, not MSBuild
+
+Follow-up to the CI entry above: the MSVC build of FLTK
+that "did not finish" was investigated, and the build was
+never the problem. In the original run (46563853922) the
+"Build FLTK (MSVC)" step produced no output at all for
+26m46s, because every command before CMake in that step
+is silent - and the silent command that never returned
+was `tar -xjf`.
+
+On the windows-2022 runner, `tar` in PowerShell resolves
+to C:\Windows\System32\tar.exe (bsdtar / libarchive
+3.8.9), whose build has no built-in bzip2 support. It
+extracts a pre-decompressed plain .tar in under a second
+and small .tar.bz2 files instantly, but stalls inside
+the bzip2 path on the full-size FLTK 1.3.11 archive
+before writing a single file (bisected in runs
+46582644061 and 46583181731). Extractors that work on the
+same archive: `cmake -E tar xjf` (about a second), 7-Zip,
+and GNU tar - which is why the MSYS2 route never hit
+this: there `tar` is GNU tar.
+
+With extraction done by CMake, the original MSVC route
+is fast: FLTK (Visual Studio 17 2022 generator, -j)
+configures, builds and installs in 77 seconds, and the
+omnimsg console and GUI follow (the icon .rc is handled
+by CMake natively, no windres recipe needed).
+
+The windows workflow is therefore back on MSVC
+(eec3d99, cherry-picked from the msvc-diag investigation
+branch): extraction via `cmake -E tar xjf`, a download
+retry (one transient proxy error was seen during the
+diagnosis), per-step timeouts, and a header comment
+documenting the bsdtar pitfall. The fixed workflow was
+proven green twice on the investigation branch (runs
+46583599991 and 46583855984, about 2 minutes each).
+
+release.yml is unchanged: its Windows job runs inside
+MSYS2 (GNU tar), so it was never affected, and whether
+the released Windows binaries should also switch from
+MinGW to MSVC builds is a separate decision.
