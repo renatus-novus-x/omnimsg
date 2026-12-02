@@ -2795,3 +2795,9 @@ the pin), FONT-LICENSE.txt, README-netbsd.txt, all re-verified
 after extraction. The version label is provisional (binaries
 are v0.1.3 plus the iconv patch from main); attaching the zip
 to a GitHub release awaits the user's instruction.
+
+Addendum: on the user's instruction the zip was attached to
+the existing v0.1.3 release as omnimsg-netbsd-x68k-v0.1.3.zip
+(same bytes), and the release notes gained a dated addendum
+explaining the NetBSD build's provenance (main 107e7a0) and
+the bundled font. The release now carries five platform zips.
