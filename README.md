@@ -10,6 +10,8 @@ Omni Messenger（omnimsg）は、サーバーなしで使える軽量なクロ�
 
 ![Windows と SX-Window でメッセージとファイルをやり取りする omnimsg のデモ](docs/demo-windows-sx.gif)
 
+![NetBSD/x68k と Windows でメッセージとファイルをやり取りする omnimsg のデモ](docs/demo-netbsd-windows.gif)
+
 - 同一サブネット内でのテキストチャット（UDP ブロードキャスト）
 - ファイル転送（UDP でファイルを案内し、受信側が TCP でダウンロード）
 - ニックネーム、チャット、ファイル名の日本語対応（通信には Shift_JIS を使用。[通信仕様](docs/protocol.md)を参照）
