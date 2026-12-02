@@ -2813,3 +2813,22 @@ install does include fonts-noto-cjk, so no bundling is needed
 there; both READMEs now state the requirement and the
 `sudo apt install fonts-noto-cjk` remedy, and note that the
 NetBSD/x68k package bundles the font.
+
+## 2026-12-02 - README: NetBSD/x68k platform coverage
+
+The READMEs mentioned NetBSD only in the Build section's GUI
+and font paragraphs; the platform list at the top and the
+Download list did not include it even though the v0.1.3
+release carries the package. Both READMEs now list
+NetBSD/x68k in the platform list and the Download list, and
+the Build section has a NetBSD/x68k subsection (console via
+netbsd/build_console.sh, GUI via the CMake steps with pkgsrc
+FLTK, package via netbsd/make_package.sh). The NetBSD demo
+GIF (docs/demo-netbsd-windows.gif) also sits under the
+SX-Window one.
+
+Reminder for future releases: the NetBSD package is built
+natively in a guest and attached to a release by hand (as
+done for v0.1.3); release.yml does not produce it. When
+cutting a new release, build and attach the NetBSD zip too,
+or the Download list will overstate what the release holds.
