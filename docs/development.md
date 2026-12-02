@@ -2751,3 +2751,31 @@ including a Japanese line (exercises iconv both directions);
 file offer + /get both ways with a checksum match; then package
 omnimsg-netbsd-x68k-<tag>.zip with a short README and attach it
 to the current release manually.
+
+## 2026-12-02 - NetBSD package: bundle the Noto Sans CJK font
+
+Font test on the NetBSD guest (pix68k rig, report in the NetBSD
+work notes): the GUI resolves fonts through Xft/fontconfig.
+With no Japanese font, fc-match falls back to Luxi Sans and
+Japanese text draws as blank glyphs. Placing the single-file
+NotoSansCJKjp-Regular.otf (16,467,736 bytes, from the official
+notofonts/noto-cjk repository) into /usr/X11R7/lib/X11/fonts/TTF
+and running fc-cache makes the GUI's existing "Noto Sans CJK JP"
+request resolve exactly, and Japanese renders (verified with a
+Japanese nickname on the members list and the log banner).
+An IPAex-only install does not fix it (the family-name request
+is not substituted), though IPAex plus a fontconfig alias for
+"Noto Sans CJK JP" also works.
+
+User decision: bundle the Noto font itself in the NetBSD
+package. packaging/netbsd/ now holds README-netbsd.txt and
+FONT-LICENSE.txt (the font's (c) 2014-2021 Adobe notice plus
+the SIL Open Font License 1.1 text; the font file itself states
+the OFL in its name table). netbsd/make_package.sh assembles
+omnimsg-netbsd-x68k-<version>.zip from guest-built binaries
+plus the font, fetching the font from the official repository
+and verifying SHA-256
+68a3fc98800b2a27b371f2fb79991daf3633bd89309d4ffaa6946fd587f375b5
+(the font is not committed to git). Remaining step: take the
+current guest binaries (console + GUI, main 107e7a0) from the
+NetBSD rig, run the script, and attach the zip to a release.
