@@ -2801,3 +2801,15 @@ the existing v0.1.3 release as omnimsg-netbsd-x68k-v0.1.3.zip
 (same bytes), and the release notes gained a dated addendum
 explaining the NetBSD build's provenance (main 107e7a0) and
 the bundled font. The release now carries five platform zips.
+
+## 2026-12-02 - README: note the GUI's Japanese font requirement
+
+At the user's prompt: the Linux GUI specifies "Noto Sans CJK JP"
+and only ever ran on hosts that already had it (this VM has
+fonts-noto-cjk installed), so a font-less Linux install would
+show the same blank-glyph symptom the NetBSD guest had, with
+nothing in the README about it. A standard Ubuntu Desktop
+install does include fonts-noto-cjk, so no bundling is needed
+there; both READMEs now state the requirement and the
+`sudo apt install fonts-noto-cjk` remedy, and note that the
+NetBSD/x68k package bundles the font.

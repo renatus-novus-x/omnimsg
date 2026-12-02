@@ -124,6 +124,12 @@ GUI version (`omnimsg-gui`). The GUI is a single FLTK frontend for
 Windows / macOS / Ubuntu / NetBSD-x68k with a member list, chat
 log, file offer bar and input box (layout modeled on IP Messenger).
 
+Japanese text in the GUI needs a Japanese font. On Linux the GUI
+asks for Noto Sans CJK JP, which a standard Ubuntu Desktop
+install already includes; if Japanese renders as blank glyphs,
+install it with `sudo apt install fonts-noto-cjk`. The
+NetBSD/x68k package bundles the font.
+
 X68000 (elf2x68k):
 ```bash
   make -f Makefile.x68k

@@ -103,6 +103,8 @@ GUI 版には、2台の端末でチャットとファイル転送を自動実演
 
 コンソール版をビルドします。FLTK 1.3 が見つかる場合は、GUI 版（`omnimsg-gui`）もビルドします。FLTK GUI は Windows、macOS、Ubuntu、NetBSD-x68k で共通です。メンバー一覧、チャットログ、ファイル案内欄、入力欄を備え、レイアウトは IP Messenger を参考にしています。
 
+GUI の日本語表示には日本語フォントが必要です。Linux では Noto Sans CJK JP を指定しており、標準の Ubuntu Desktop には含まれますが、日本語が空白の字形で表示される場合は `sudo apt install fonts-noto-cjk` で導入してください。NetBSD/x68k 版のパッケージにはフォントを同梱しています。
+
 ### X68000 のコンソール版（elf2x68k）
 
 ```bash
