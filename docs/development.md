@@ -2779,3 +2779,19 @@ and verifying SHA-256
 (the font is not committed to git). Remaining step: take the
 current guest binaries (console + GUI, main 107e7a0) from the
 NetBSD rig, run the script, and attach the zip to a release.
+
+## 2026-12-02 - NetBSD package assembled
+
+Guest binaries received from the NetBSD rig and verified:
+console 46,424 bytes (SHA-256 b3766849...), GUI 68,672 bytes
+(e8acb6c3...), both NetBSD 11.1 m68k ELF. Provenance checked on
+the rig: the guest source tree's seven files hash-match the
+repository blobs at 107e7a0 (including the iconv patch); the
+console was rebuilt in the guest with netbsd/build_console.sh
+(two builds, identical hash). netbsd/make_package.sh produced
+omnimsg-netbsd-x68k-v0.1.3+107e7a0.zip (13,698,802 bytes):
+omnimsg, omnimsg-gui, NotoSansCJKjp-Regular.otf (hash matches
+the pin), FONT-LICENSE.txt, README-netbsd.txt, all re-verified
+after extraction. The version label is provisional (binaries
+are v0.1.3 plus the iconv patch from main); attaching the zip
+to a GitHub release awaits the user's instruction.
