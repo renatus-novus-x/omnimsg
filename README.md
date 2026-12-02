@@ -16,7 +16,7 @@ Omni Messenger（omnimsg）は、サーバーなしで使える軽量なクロ�
 - ファイル転送（UDP でファイルを案内し、受信側が TCP でダウンロード）
 - ニックネーム、チャット、ファイル名の日本語対応（通信には Shift_JIS を使用。[通信仕様](docs/protocol.md)を参照）
 - サーバー不要
-- Windows、macOS、Linux、X68000（Human68k／SX-Window、elf2x68k／elf2x68k-sx + libsocket）に対応
+- Windows、macOS、Linux、X68000（Human68k／SX-Window、elf2x68k／elf2x68k-sx + libsocket）、NetBSD/x68k に対応
 
 構成
 ----
@@ -92,6 +92,7 @@ GUI 版には、2台の端末でチャットとファイル転送を自動実演
 - macOS Universal（Intel / Apple Silicon）
 - Ubuntu x64
 - X68000（Human68k コンソール / SX-Window）
+- NetBSD/x68k（コンソール / FLTK GUI。日本語フォント同梱）
 
 ビルド
 ------
@@ -118,6 +119,14 @@ GUI の日本語表示には日本語フォントが必要です。Linux では 
 ```bash
   bash sx/build_sx.sh        # omnimsg-sx.x を生成
 ```
+
+### NetBSD/x68k
+
+```bash
+  sh netbsd/build_console.sh   # コンソール版（ベースシステムの cc のみ）
+```
+
+GUI 版は FLTK 1.3（pkgsrc）を入れた NetBSD/x68k 上で、Windows / macOS / Linux と同じ CMake 手順でビルドします。配布パッケージは `netbsd/make_package.sh` で作成し、日本語フォント（Noto Sans CJK JP）を同梱します。
 
 X68000 での動作
 ---------------

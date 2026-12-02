@@ -22,6 +22,7 @@ Features:
       * Windows
       * macOS / Linux
       * X68000 (Human68k / SX-Window, elf2x68k / elf2x68k-sx + libsocket)
+      * NetBSD/x68k
 
 Architecture
 ------------
@@ -113,6 +114,7 @@ Download the latest console and GUI binaries from [GitHub Releases](https://gith
 - macOS Universal (Intel and Apple Silicon)
 - Ubuntu x64
 - X68000 (Human68k console and SX-Window)
+- NetBSD/x68k (console and FLTK GUI, Japanese font bundled)
 
 Build
 -----
@@ -140,6 +142,15 @@ SX-Window version (elf2x68k-sx environment required):
 ```bash
   bash sx/build_sx.sh        # produces omnimsg-sx.x
 ```
+NetBSD/x68k:
+```bash
+  sh netbsd/build_console.sh   # console version, base-system cc only
+```
+The GUI version builds on NetBSD/x68k with FLTK 1.3 (from
+pkgsrc) using the same CMake steps as Windows / macOS / Linux.
+The distribution package is assembled with
+`netbsd/make_package.sh` and bundles the Japanese font
+(Noto Sans CJK JP).
 Notes (X68000)
 --------------
 - Receive is implemented as non-blocking by checking how many bytes are waiting
