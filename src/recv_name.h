@@ -20,8 +20,9 @@
       fails with "too many existing files" - after the data has
       already arrived (seen live on the ix68k + hfsnet rig,
       2026-11-30). The core's Human68k naming used to assume
-      the native 18.3 name space, with the counter placed after
-      character 8 - exactly beyond the 8.3 truncation point.
+      names longer than the standard 8.3 form, with the counter
+      placed after character 8 - exactly beyond the 8.3
+      truncation point.
 
   So on X68000 the candidates are generated in 8.3 form from
   the start:

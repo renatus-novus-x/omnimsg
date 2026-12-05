@@ -2231,15 +2231,16 @@ prefix RECV_WIN with that existing file, so all 100
 existence probes hit it. A discriminator offer,
 WINSEND3.TXT, failed with the same error exactly as
 predicted (13:35:58), while the collision-free DATA2.TXT
-succeeded. The core's Human68k naming assumes the native
-18.3 name space (counter placed after character 8);
-on an 8.3 volume the counter is beyond the truncation
-point and the scheme collapses whenever a same-prefix
-recv_* file already exists. No fix adopted here: the
-right scheme for 8.3 volumes (counter inside the first
-8 characters, or strict 8.3 naming on such volumes) is
-a design decision left open. Real Human68k-format disks
-(18.3) are unaffected.
+succeeded. The core's Human68k naming assumes names
+longer than the standard 8.3 form (counter placed after
+character 8); on an 8.3 volume the counter is beyond the
+truncation point and the scheme collapses whenever a
+same-prefix recv_* file already exists. No fix adopted
+here: the right scheme for 8.3 volumes (counter inside
+the first 8 characters, or strict 8.3 naming on such
+volumes) is a design decision left open. Volumes in
+Human68k's own format, which accept the longer names,
+are unaffected.
 
 Rig left as found: guest image and hostdrv-a/OMNISX.X
 restored to the pre-run copies, all test processes
@@ -2250,8 +2251,9 @@ commit/push.
 
 Defect (found live earlier the same day, see the hfsnet
 entry above): the never-overwrite candidates
-recv_<name>, recv_<name>_1 ... _99 assume the Human68k
-18.3 name space. On a volume that truncates to 8.3, every
+recv_<name>, recv_<name>_1 ... _99 assume names longer
+than the standard Human68k 8.3 form. On a volume that
+truncates to 8.3, every
 candidate for WINSEND2.TXT collapsed onto the existing
 RECV_WIN.TXT (from WINSEND.TXT) and the download failed
 with "too many existing files" after the full stream had
