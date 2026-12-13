@@ -169,3 +169,9 @@ Documentation
 - [Wire protocol](docs/protocol.md)
 - [Development notes](docs/development.md) for implementation status, known issues, and test results
 - [Contributor guide](AGENTS.md) for project rules for contributors and AI assistants
+
+## Acknowledgements
+
+This project was developed with Muse, Meta's personal AI agent (builds, emulator verification, and documentation).
+
+If you are interested in a personal agent, you can try Muse here: https://muse.ai/join (enter the code **RARMB6** in Settings within 48 hours of joining, and both you and I receive bonus tokens)
