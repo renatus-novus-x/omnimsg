@@ -2834,3 +2834,70 @@ natively in a guest and attached to a release by hand (as
 done for v0.1.3); release.yml does not produce it. When
 cutting a new release, build and attach the NetBSD zip too,
 or the Download list will overstate what the release holds.
+
+## 2026-12-24 - SX-Window file picker panel
+
+The SX frontend gained a file picker: an "Attach..." button on
+the status line (or the `/attach` command) opens an in-window
+panel over the members/log area with a drive row (DOS GETDPB
+scan), 10 entries per page (directories first via TSFiles/
+TSNFiles attribute filtering, then files with sizes, ".."
+parent entry, 1024-entry cap), single-click directory entry /
+file selection, Send/Enter to confirm, Cancel/ESC to abort,
+cursor-key selection. The design follows SFGetFile from the
+C MAGAZINE serial on SX-Window programming (originally by
+Koichi Yamamoto, generalized by Tomooki Yoshino); the
+implementation is original and uses no appendix code (user
+decision 2026-12-24). Acknowledgements added to both READMEs.
+The core is unchanged; confirming calls
+`omni_core_send_offer()`. The main loop keeps polling while
+the panel is open.
+
+Verified: VM-local pix68k (SX HD image, INETD) screenshots of
+the main window, the open panel, DOCS navigation, and Cancel
+restoring the main window pixel-identically; selecting a file
+issued an offer. Windows: pix68k on DESKTOP-KC4KPMK (scripted
+input) picked DOCS/NOTE.TXT from the panel and the Windows GUI
+received it via Get, SHA-256 matched
+(f09d80d2...116ee); left-screen recording edited by cuts only
+(omnimsg-sx-picker-windows-20261224.mp4). macOS: a console
+build on the Mac mini received the same SX offer and
+downloaded NOTE.TXT with matching SHA-256 (reverse-fetch).
+Not verified: mouse operation of the panel (synthetic clicks
+did not capture the mouse in the Windows pix68k window; the
+click hit-testing is implemented but unexercised), real
+X68000 hardware, and the Mac GUI (console only). Cursor keys
+must be told apart by scan code in SX events (cursor-down
+carries ascii 0x1b, the same as ESC; down = code 0x3e).
+Inverted text did not render in this graph setup, so the
+selection and current drive are shown with frames instead.
+
+Redraw flicker fix (same day, after the user pointed at the
+~22 s mark of the Windows video, where each scripted
+cursor-down erased and redrew the whole panel): the picker
+repaint is split into subregions (header/path, drive row,
+entry list, selected name/buttons) with the panel and list
+frames as chrome painted once on open; a selection move
+repaints only the two rows whose frame changes plus the
+selected-name line, and a clamped move repaints nothing.
+Members/log updates while the panel is open are deferred
+instead of repainting the panel. A burst of key events
+without an idle gap coalesces into one picker repaint at
+the final selection (capped at 16 keys). Verified on
+VM-local pix68k: panel open, cursor-down selection, DOCS
+navigation, and Cancel restoring the main window
+pixel-identically (screenshots
+omnimsg-sx-picker-*-20261224-v2.png).
+Windows video retaken window-only (guest screen and GUI
+window crops, no desktop/taskbar): omnimsg-sx-picker-
+windows-20261224-v2.mp4, 20 s; the navigation burst shows
+no blank panel frame, and NOTE.TXT again arrived with
+matching SHA-256. The v1 video was deleted at the user's
+request. macOS: the FLTK GUI (existing Dec 1 build) was
+launched over SSH, received the SX picker's NOTE.TXT
+offer, and Get (driven by keyboard focus, synthetic mouse
+clicks did not land) downloaded it with matching SHA-256
+(f09d80d2...116ee). A Mac video was attempted but SSH
+screencapture returns wallpaper and menu bar only (TCC),
+so no Mac video was made; the Terminal-window and
+LaunchAgent routes remain off-limits.
