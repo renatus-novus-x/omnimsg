@@ -172,6 +172,8 @@ Documentation
 
 ## Acknowledgements
 
+The SX-Window file picker was implemented from scratch, following the design of SFGetFile (originally by Koichi Yamamoto) from the C MAGAZINE serial on SX-Window programming by Tomooki Yoshino.
+
 This project was developed with Muse, Meta's personal AI agent (builds, emulator verification, and documentation).
 
 If you are interested in a personal agent, you can try Muse here: https://muse.ai/join (enter the code **RARMB6** in Settings within 48 hours of joining, and both you and I receive bonus tokens)
