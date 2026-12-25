@@ -2901,3 +2901,40 @@ clicks did not land) downloaded it with matching SHA-256
 screencapture returns wallpaper and menu bar only (TCC),
 so no Mac video was made; the Terminal-window and
 LaunchAgent routes remain off-limits.
+
+## 2026-12-25 - v0.1.4 release
+
+Released v0.1.4 (tag on 84c96ba) addressing the pre-release
+concerns raised the same day:
+
+- macos CI: the 2026-12-24 push run (51601567222) had been
+  cancelled after 15 minutes (runner stall); the rerun and the
+  new push runs (windows/macos/ubuntu) all passed.
+- X68000 package READMEs (English and Japanese) now document
+  the SX Attach... button and /attach alongside /send; they
+  previously said there is no file picker.
+- The SX demo GIF (docs/demo-windows-sx.gif) was remade from
+  the 2026-12-24 picker video: 1200x462, 835,717 bytes,
+  SX-Window/Windows label band matching the NetBSD GIF.
+- SXREF repinned from 65e3c31 to elf2x68k-sx main 42b57dc
+  after building omnimsg-sx.x at both refs locally and
+  confirming byte identity (114,142 bytes, md5
+  ef7dfe3417960fc7c759d5c26fd49e06 at both).
+- Release rehearsal on release-verify/v0.1.4 (run
+  51725799499): windows/macos/ubuntu/x68000 all passed.
+  Tag run 51726280555 published the Release with 4 assets
+  (windows 536,630 / macos 706,752 / ubuntu 424,384 /
+  x68000 123,050 bytes).
+- NetBSD/x68k zip attached by hand as usual: guest-rebuilt
+  binaries (omnimsg 46,424 bytes, omnimsg-gui 68,672 bytes;
+  SHA-256 identical to the 2026-12-02 build, as the
+  NetBSD-relevant sources are unchanged since 107e7a0 apart
+  from a comment), assembled with netbsd/make_package.sh,
+  omnimsg-netbsd-x68k-v0.1.4.zip 13,698,802 bytes. The
+  Release now has 5 assets.
+- The stale msvc-diag remote branch was deleted (its final
+  commit had been cherry-picked into main; the rest were
+  diagnostic probes).
+
+Unverified, as before: picker mouse operation and real
+X68000 hardware.
