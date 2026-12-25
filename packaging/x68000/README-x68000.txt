@@ -76,8 +76,13 @@ Start omnimsg-sx.x from SX-WINDOW ver3.1, with the TCP/IP
 driver resident. Type a message in the input field at the
 bottom and press Enter to send it.
 
-To offer a file, type "/send <file name>" in the input
-field. There is no file picker.
+To offer a file, click the "Attach..." button at the
+right end of the status line (or type "/attach" in the
+input field) and pick a file in the panel: click a
+drive or folder to move, click a file to select it,
+then click "Send" (Enter also confirms, Esc cancels).
+Typing "/send <file name>" in the input field also
+works, as in the console version.
 
 Demo mode: if a file named DEMO is in the folder the
 application starts in, omnimsg-sx.x starts in demo mode
