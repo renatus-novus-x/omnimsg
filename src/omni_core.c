@@ -8,7 +8,9 @@
   interactive behaviour on top of this API.
 
   Wire protocol (docs/protocol.md):
-    chat     OM1|<nick>|<text>
+    chat     OM1|<nick>|#<msgid>|<text>   (msgid: 16 hex digits,
+             boot value + sequence; legacy OM1|<nick>|<text>
+             without a msgid is still accepted, undeduplicated)
     offer    OM2O|<nick>|<id>|<tcp_port>|<name>|<size>
              (tcp_port 0 = reverse fetch: the server cannot
              accept TCP connections; see OM2R)
@@ -122,6 +124,26 @@ typedef struct {
 } hello_reply_t;
 static hello_reply_t g_hello_replies[HELLO_REPLY_SLOTS];
 static uint32_t g_rng_state = 0;
+/* Chat message-ID deduplication: a dual-homed sender/receiver
+   pair delivers the same broadcast twice (once per interface
+   pair), so every chat packet carries a message ID - a random
+   per-process boot value plus a per-message sequence - and
+   receivers drop (nick, msgid) pairs already seen. The nick,
+   not the source address, is part of the key: duplicates may
+   arrive from different interface addresses of the sender.
+   Modelled on IP Messenger, whose packets carry a packet
+   number and whose receiver keeps a cache of seen packets. */
+#define MSG_DEDUPE_SLOTS 128
+typedef struct {
+  int used;
+  char nick[MAX_NICK];
+  uint32_t boot;
+  uint32_t seq;
+} msg_seen_t;
+static msg_seen_t g_msg_seen[MSG_DEDUPE_SLOTS];
+static int g_msg_seen_next = 0;
+static uint32_t g_msg_boot = 0;
+static uint32_t g_msg_seq = 0;
 /* One-shot startup re-send of the hello, HELLO_STARTUP_RESEND_MS
    after init (0 = not pending). */
 static uint32_t g_startup_resend_due_ms = 0;
@@ -342,11 +364,17 @@ static void copy_bounded(char *dst, int dst_size, const char *src) {
 }
 
 /* ---------------- chat protocol ----------------
-   Packet: OM1|<nick>|<text>   (nick and text are Shift_JIS)
+   Packet: OM1|<nick>|#<msgid>|<text>
+     msgid is 16 lowercase hex digits: a random per-process
+     boot value (8) followed by a per-message sequence (8).
+   Legacy packets without the msgid field, OM1|<nick>|<text>,
+   are still accepted (displayed, never deduplicated).
+   Nick and text are Shift_JIS; the msgid is ASCII hex.
 */
 
 static void format_chat_packet(char *out, int out_size,
-                               const char *nick, const char *text) {
+                               const char *nick, const char *text,
+                               uint32_t boot, uint32_t seq) {
   if (!out || out_size <= 0) {
     return;
   }
@@ -367,17 +395,35 @@ static void format_chat_packet(char *out, int out_size,
     tmp[j++] = c;
   }
   tmp[j] = '\0';
-  snprintf(out, (size_t)out_size, "OM1|%s|%s", nick, tmp);
+  /* The '#' + 16 hex digits field cannot be mistaken for the
+     start of a legacy message body except by a body literally
+     beginning "#<16 hex digits>|", which a legacy sender would
+     have to type on purpose; see docs/protocol.md. ASCII hex
+     only, so the field is Shift_JIS safe by construction. */
+  snprintf(out, (size_t)out_size, "OM1|%s|#%08x%08x|%s", nick,
+           (unsigned)boot, (unsigned)seq, tmp);
 }
 
-static int parse_chat_packet(const char *pkt,
-                             char *nick_out, int nick_out_size,
-                             char *text_out, int text_out_size) {
+static int hex_digit_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* Parse OM1. On success returns 0; *has_id is 1 when a msgid
+   field was present (boot/seq filled), 0 for a legacy packet. */
+static int parse_chat_packet_id(const char *pkt,
+                                char *nick_out, int nick_out_size,
+                                char *text_out, int text_out_size,
+                                uint32_t *boot_out, uint32_t *seq_out,
+                                int *has_id_out) {
   if (!pkt || !nick_out || !text_out || nick_out_size <= 0 || text_out_size <= 0) {
     return -1;
   }
   nick_out[0] = '\0';
   text_out[0] = '\0';
+  if (has_id_out) *has_id_out = 0;
 
   if (strncmp(pkt, "OM1|", 4) != 0) {
     return -1;
@@ -404,13 +450,67 @@ static int parse_chat_packet(const char *pkt,
   sjis_truncate(nick_out, (size_t)(nick_out_size - 1));
 
   p = bar + 1;
-  int tlen = (int)strlen(p);
-  if (tlen >= text_out_size) {
-    tlen = text_out_size - 1;
+  /* Optional msgid field: '#' + exactly 16 hex digits + '|'.
+     Anything else means the rest of the packet is the body of
+     a legacy packet, '|' characters included. */
+  if (p[0] == '#' && strlen(p) >= 18 && p[17] == '|') {
+    uint32_t boot = 0, seq = 0;
+    int ok = 1;
+    int i;
+    for (i = 0; i < 8; i++) {
+      int v = hex_digit_val(p[1 + i]);
+      if (v < 0) { ok = 0; break; }
+      boot = (boot << 4) | (uint32_t)v;
+    }
+    if (ok) {
+      for (i = 0; i < 8; i++) {
+        int v = hex_digit_val(p[9 + i]);
+        if (v < 0) { ok = 0; break; }
+        seq = (seq << 4) | (uint32_t)v;
+      }
+    }
+    if (ok) {
+      if (boot_out) *boot_out = boot;
+      if (seq_out) *seq_out = seq;
+      if (has_id_out) *has_id_out = 1;
+      p += 18;
+    }
   }
-  memcpy(text_out, p, (size_t)tlen);
-  text_out[tlen] = '\0';
-  sjis_truncate(text_out, (size_t)(text_out_size - 1));
+
+  {
+    int tlen = (int)strlen(p);
+    if (tlen >= text_out_size) {
+      tlen = text_out_size - 1;
+    }
+    memcpy(text_out, p, (size_t)tlen);
+    text_out[tlen] = '\0';
+    sjis_truncate(text_out, (size_t)(text_out_size - 1));
+  }
+  return 0;
+}
+
+/* 1 when (nick, boot, seq) was already seen - a duplicate
+   delivery of the same message, dropped by the caller.
+   Otherwise records it in the bounded ring cache (oldest
+   entry evicted) and returns 0. The nick is the wire nick,
+   compared byte-wise like is_self_packet(). */
+static int msg_seen_before(const char *nick_wire,
+                           uint32_t boot, uint32_t seq) {
+  int i;
+  for (i = 0; i < MSG_DEDUPE_SLOTS; i++) {
+    if (g_msg_seen[i].used && g_msg_seen[i].boot == boot &&
+        g_msg_seen[i].seq == seq &&
+        strcmp(g_msg_seen[i].nick, nick_wire) == 0) {
+      return 1;
+    }
+  }
+  g_msg_seen[g_msg_seen_next].used = 1;
+  copy_bounded(g_msg_seen[g_msg_seen_next].nick,
+               (int)sizeof(g_msg_seen[g_msg_seen_next].nick),
+               nick_wire);
+  g_msg_seen[g_msg_seen_next].boot = boot;
+  g_msg_seen[g_msg_seen_next].seq = seq;
+  g_msg_seen_next = (g_msg_seen_next + 1) % MSG_DEDUPE_SLOTS;
   return 0;
 }
 
@@ -837,21 +937,46 @@ static int offer_add_local(const char *nick, const char *path, uint32_t id, uint
   return 0;
 }
 
-static void offer_add_remote(const char *nick, struct in_addr host, uint32_t id, uint16_t tcp_port,
-                             const char *name, uint64_t size) {
+/* Returns 1 when a new remote offer was registered, 0 when
+   this packet was a duplicate delivery of a known offer (or
+   our own offer looping back). The caller fires on_offer only
+   for new offers, so a dual-homed LAN does not print the same
+   offer twice. Duplicates are matched by (nick, id), not by
+   source address: the second copy may arrive from the
+   sender's other interface address. The stored host is
+   refreshed to the latest copy's address either way. */
+static int offer_add_remote(const char *nick, struct in_addr host, uint32_t id, uint16_t tcp_port,
+                            const char *name, uint64_t size) {
   offer_t *o;
+  int is_new = 0;
   /* Our own broadcast offer loops back to us: it is already in the
      table as a local offer and must not be duplicated/overwritten. */
   if (offer_find_local(id)) {
-    return;
+    return 0;
   }
-  o = offer_find_remote(host, id);
+  o = NULL;
+  {
+    int i;
+    for (i = 0; i < MAX_OFFERS; i++) {
+      if (g_offers[i].used && !g_offers[i].is_local &&
+          g_offers[i].id == id &&
+          strncmp(g_offers[i].nick, nick ? nick : "anon",
+                  sizeof(g_offers[i].nick) - 1) == 0) {
+        o = &g_offers[i];
+        break;
+      }
+    }
+  }
+  if (!o) {
+    o = offer_find_remote(host, id);
+  }
   if (!o) {
     o = offer_alloc();
+    is_new = 1;
   }
   if (!o) {
     noticef("[warn] offer table full");
-    return;
+    return 0;
   }
   o->is_local = 0;
   o->id = id;
@@ -865,6 +990,7 @@ static void offer_add_remote(const char *nick, struct in_addr host, uint32_t id,
   copy_bounded(o->name, (int)sizeof(o->name), name ? name : "file");
   text_truncate_local(o->name, (int)sizeof(o->name) - 1);
   o->size = size;
+  return is_new;
 }
 
 static int udp_send_offer(sock_t udp_sock,
@@ -1937,6 +2063,9 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   memset(&g_self_peer, 0, sizeof(g_self_peer));
   g_self_valid = 0;
   memset(g_hello_replies, 0, sizeof(g_hello_replies));
+  memset(g_msg_seen, 0, sizeof(g_msg_seen));
+  g_msg_seen_next = 0;
+  g_msg_seq = 0;
   deferred_gets_clear();
   revserve_reqs_clear();
   g_poll_seq = 0;
@@ -1980,6 +2109,11 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
     g_rng_state = 0x9E3779B9u;
   }
   (void)rng_next();
+  /* Per-process boot value for chat message IDs: two rng draws
+     plus the clock, so a restarted sender does not reuse the
+     (boot, seq) pairs receivers still hold in their dedupe
+     caches. */
+  g_msg_boot = (rng_next() << 16) ^ rng_next() ^ (uint32_t)time(NULL);
 
 #if !defined(_WIN32) && !defined(__human68k__)
   /* A disconnected TCP peer must not kill the process with SIGPIPE;
@@ -2174,12 +2308,20 @@ void omni_core_poll(void) {
     {
       char from_nick[MAX_NICK];
       char from_text[MAX_TEXT];
-      if (parse_chat_packet(buf, from_nick, (int)sizeof(from_nick),
-                            from_text, (int)sizeof(from_text)) == 0) {
+      uint32_t msg_boot = 0, msg_seq = 0;
+      int msg_has_id = 0;
+      if (parse_chat_packet_id(buf, from_nick, (int)sizeof(from_nick),
+                               from_text, (int)sizeof(from_text),
+                               &msg_boot, &msg_seq, &msg_has_id) == 0) {
         char nick_local[MAX_NICK * 2];
         if (is_self_packet(&from, from_nick)) {
           continue; /* own line coming back: the send echo is
                        the one display of it */
+        }
+        if (msg_has_id &&
+            msg_seen_before(from_nick, msg_boot, msg_seq)) {
+          continue; /* same message delivered again via another
+                       interface pair (dual-homed LAN) */
         }
         char text_local[MAX_TEXT * 2];
         text_wire_to_local(from_nick, nick_local, (int)sizeof(nick_local));
@@ -2208,8 +2350,9 @@ void omni_core_poll(void) {
         text_wire_to_local(onick, onick_local, (int)sizeof(onick_local));
         text_wire_to_local(oname, oname_local, (int)sizeof(oname_local));
         peer_touch(inet_ntoa(from.sin_addr), onick_local);
-        offer_add_remote(onick_local, from.sin_addr, oid, otcp, oname_local, osz);
-        if (g_cb.on_offer) {
+        if (offer_add_remote(onick_local, from.sin_addr, oid, otcp,
+                             oname_local, osz) &&
+            g_cb.on_offer) {
           offer_t *o = offer_find_remote(from.sin_addr, oid);
           if (o) {
             omni_offer_info v;
@@ -2277,7 +2420,13 @@ int omni_core_send_chat(const char *text) {
     return -1;
   }
   text_local_to_wire(text, line_wire, (int)sizeof(line_wire));
-  format_chat_packet(pkt, (int)sizeof(pkt), g_nick_wire, line_wire);
+  /* Fresh message ID per send (demo lines and --send one-shots
+     come through here too). The local echo below is not put in
+     the dedupe cache: our own packets are dropped by
+     is_self_packet() before the cache is consulted. */
+  g_msg_seq++;
+  format_chat_packet(pkt, (int)sizeof(pkt), g_nick_wire, line_wire,
+                     g_msg_boot, g_msg_seq);
   rc = sendto_all_dests(g_udp, pkt);
   if (rc == 0 && g_cb.on_chat) {
     /* The one local echo of an own line, owned by the core so

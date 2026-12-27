@@ -139,6 +139,9 @@ cc -std=c99 -Wall -Wextra -Isrc tests/test_recv_name.c -o test_recv_name
 cc -std=c99 -Wall -Wextra -Isrc tests/test_workdir.c -o test_workdir
 ./test_workdir
 
+cc -std=c99 -Wall -Wextra -Isrc tests/test_msg_dedupe.c -o test_msg_dedupe
+./test_msg_dedupe
+
 # TCP file transfer end-to-end over loopback (run in a scratch dir):
 cc -std=c99 -Wall -Wextra -Isrc tests/test_filetransfer.c -o test_filetransfer
 ./test_filetransfer

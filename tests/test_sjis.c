@@ -81,36 +81,36 @@ static void test_parse_chat(void) {
 
   /* Nickname containing a 2-byte character whose trail byte is
      the field separator itself. */
-  CHECK(parse_chat_packet("OM1|" PAIR7C "|hello", nick, (int)sizeof(nick),
-                          text, (int)sizeof(text)) == 0);
+  CHECK(parse_chat_packet_id("OM1|" PAIR7C "|hello", nick, (int)sizeof(nick),
+                          text, (int)sizeof(text), NULL, NULL, NULL) == 0);
   CHECK(strcmp(nick, PAIR7C) == 0);
   CHECK(strcmp(text, "hello") == 0);
 
   /* Nickname with the 0x5C-trail character. */
-  CHECK(parse_chat_packet("OM1|" HYOU "|hi", nick, (int)sizeof(nick),
-                          text, (int)sizeof(text)) == 0);
+  CHECK(parse_chat_packet_id("OM1|" HYOU "|hi", nick, (int)sizeof(nick),
+                          text, (int)sizeof(text), NULL, NULL, NULL) == 0);
   CHECK(strcmp(nick, HYOU) == 0);
   CHECK(strcmp(text, "hi") == 0);
 
   /* Plain ASCII still works. */
-  CHECK(parse_chat_packet("OM1|Mac|hello x68k", nick, (int)sizeof(nick),
-                          text, (int)sizeof(text)) == 0);
+  CHECK(parse_chat_packet_id("OM1|Mac|hello x68k", nick, (int)sizeof(nick),
+                          text, (int)sizeof(text), NULL, NULL, NULL) == 0);
   CHECK(strcmp(nick, "Mac") == 0);
   CHECK(strcmp(text, "hello x68k") == 0);
 
   /* A long nickname is truncated at a character boundary. */
   {
     char small[3];
-    CHECK(parse_chat_packet("OM1|\x82\xA0\x82\xA2|x", small, (int)sizeof(small),
-                            text, (int)sizeof(text)) == 0);
+    CHECK(parse_chat_packet_id("OM1|\x82\xA0\x82\xA2|x", small, (int)sizeof(small),
+                            text, (int)sizeof(text), NULL, NULL, NULL) == 0);
     CHECK(strcmp(small, "\x82\xA0") == 0);
   }
 
   /* Malformed packets are rejected. */
-  CHECK(parse_chat_packet("OM1|noseparator", nick, (int)sizeof(nick),
-                          text, (int)sizeof(text)) != 0);
-  CHECK(parse_chat_packet("OM2|a|b", nick, (int)sizeof(nick),
-                          text, (int)sizeof(text)) != 0);
+  CHECK(parse_chat_packet_id("OM1|noseparator", nick, (int)sizeof(nick),
+                          text, (int)sizeof(text), NULL, NULL, NULL) != 0);
+  CHECK(parse_chat_packet_id("OM2|a|b", nick, (int)sizeof(nick),
+                          text, (int)sizeof(text), NULL, NULL, NULL) != 0);
 }
 
 static void test_parse_offer(void) {
