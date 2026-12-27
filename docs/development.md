@@ -2995,3 +2995,32 @@ verified), and a file received into ~/Downloads by the
 directory and demo-file creation in ~/Downloads are the
 evidence for the receive path). No tag or Release was made;
 this ships with the next release.
+
+## 2026-12-27 - v0.1.4 macOS asset replaced with the .app package
+
+At the user's instruction, only the macOS asset of the v0.1.4
+Release was replaced in place with the .app package; the other
+four assets are unchanged and no new tag was made. The package
+came from the release rehearsal artifact (run 52093020686,
+built from main f587718, so it includes the .app support and
+the ~/Downloads workdir fallback that the v0.1.4 tag predates):
+on the Intel Mac mini the bundle version was set from the
+0.0.0 rehearsal placeholder to 0.1.4 (PlistBuddy), the bundle
+re-signed ad-hoc (codesign --force --deep --sign -, verified
+--deep --strict), and the dist tree re-packed with ditto as
+omnimsg-macos-universal-v0.1.4.zip (1,212,173 bytes, SHA-256
+8700f6a094d3d35e39ec90dce933fc037d8b87ff4c2732d8a758435be7484bf6).
+Checked before upload: bundle structure, plutil -lint,
+executable bits in the zip, universal x86_64+arm64 slices for
+both binaries, Info.plist version 0.1.4 with
+NSLocalNetworkUsageDescription, and the iconutil-generated
+icns entry types (ic04/ic05 for the small sizes, no icp4/icp5
+PNG entries). Uploaded with gh release upload --clobber; a
+dated EN/JA note was appended to the release notes. After
+upload the asset was re-downloaded (SHA-256 match), unpacked
+on the Mac mini (plist version 0.1.4, signature verify OK),
+launched with `open` (process up, UDP 24250 bound) and closed
+again; test files were removed.
+
+Unverified: Gatekeeper dialog on a quarantined download,
+Finder double-click by hand, Apple Silicon execution.
