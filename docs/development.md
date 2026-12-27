@@ -3024,3 +3024,70 @@ again; test files were removed.
 
 Unverified: Gatekeeper dialog on a quarantined download,
 Finder double-click by hand, Apple Silicon execution.
+
+## 2026-12-28 - Chat message-ID deduplication (dual-homed LAN)
+
+User report (screenshot, 2026-12-28 02:34): a chat line sent
+from the Windows PC displayed twice on the macOS GUI. Both
+machines are dual-homed (wired + Wi-Fi on 192.168.11.0/24), so
+one broadcast is delivered once per interface pair; Members
+already deduped by (IP, nick) but chat had no identifier, so
+the receiver could not tell a duplicate delivery from the
+same text sent twice.
+
+Design, following IP Messenger (its packets carry a packet
+number and the receiver caches seen packets): chat is now
+OM1|<nick>|#<msgid>|<text>, msgid being 16 hex digits - a
+random per-process boot value plus a per-message sequence.
+Receivers keep a bounded ring cache of 128 seen (nick, msgid)
+pairs and drop repeats; the nick, not the source address, is
+in the key because copies may arrive from the sender's other
+interface address. The boot value prevents a restarted
+sender's sequence colliding with cached pairs. Identical text
+sent twice carries different msgids and displays twice. The
+self echo is not cached (own packets are dropped by the self
+filter first); demo lines and --send go through
+omni_core_send_chat() and get fresh IDs like any send.
+
+Compatibility: legacy OM1|<nick>|<text> is still accepted and
+displayed, undeduplicated. A legacy client receiving the new
+form shows "#<msgid>|<text>" as the body - a cosmetic wart in
+mixed-version use, chosen over a new packet tag (legacy
+clients would print it as a raw unknown packet and stop
+learning presence from chat) and over a trailing ID field
+(same wart, plus ambiguity with '|' in the body). A legacy
+body literally starting "#<16 hex digits>|" would be read as
+a msgid; accepted as vanishingly unlikely.
+
+OM0/OM2O checked for the same effect. OM0: peer table keyed
+(IP, nick) absorbs same-address duplicates and the fast
+response fires only on newly learned peers, so no double
+reply; a sender heard from two addresses still appears as
+two members (unchanged, deliberate - nick-only keying would
+collapse distinct same-nick machines). OM2O: duplicate
+deliveries did re-fire on_offer (duplicate offer log lines)
+and, from the sender's other address, registered a second
+offer entry. Fixed: offer_add_remote() now matches by
+(nick, id), refreshes the stored host, and reports whether
+the offer is new; on_offer fires only for new offers.
+
+Verification: new tests/test_msg_dedupe.c (round trip, '|' in
+body, duplicate drop, same text/new ID kept, other nick kept,
+boot-value separation, legacy accepted, id-lookalike bodies
+stay legacy, cache eviction bound, duplicate offers from both
+interface addresses register once); all 11 host tests pass.
+VM console build, Human68k console (omnimsg.x 107,708 bytes)
+and SX build (omnimsg-sx.x 114,650 bytes) compile; the VM has
+no FLTK, so the GUI build is covered by CI. Live check on the
+dual-homed Mac mini (console build, test port 24260, user's
+GUI on 24250 untouched): the same msgid packet injected via
+broadcast and both interface unicasts displayed once; a
+legacy packet injected twice displayed three times (broadcast
+itself arrived twice - the original bug, still visible for
+legacy senders); the same text sent twice via --send
+displayed twice. Test processes/files removed afterwards.
+
+Unverified: Windows GUI sender to macOS GUI receiver with
+both on the new build (the reporter's exact setup; needs a
+release or a hand-deployed Windows build), real X68000
+hardware.

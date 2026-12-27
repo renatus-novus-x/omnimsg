@@ -14,13 +14,42 @@ below (merged from the ChatGPT-developed file-transfer tree on
 Packet format (text, one packet per message):
 
 ```
-OM1|<nick>|<text>
+OM1|<nick>|#<msgid>|<text>
 ```
 
 - `<nick>`: 1-31 bytes in Shift_JIS, must not contain `|` or control
   characters. Enforced by the client when parsing `--nick`.
+- `<msgid>`: message ID, `#` followed by exactly 16 lowercase hex
+  digits: a random per-process boot value (8 digits) and a
+  per-message sequence number (8 digits, starting at 1). ASCII
+  only, so the field is Shift_JIS safe by construction.
 - `<text>`: message body (Shift_JIS). CR and LF characters are stripped by the
-  sender. May contain `|` (only the first two separators are parsed).
+  sender. May contain `|` (only the separators before the body are
+  parsed).
+- Duplicate suppression: on a LAN where the sender and receiver
+  are both dual-homed (e.g. wired and Wi-Fi on the same subnet),
+  one broadcast is delivered once per interface pair and would
+  otherwise display two or more times. Receivers keep a bounded
+  cache (128 entries, oldest evicted) of seen (nick, msgid)
+  pairs and silently drop repeats. The nick, not the source
+  address, is part of the key, because duplicate copies may
+  arrive from different interface addresses of the sender. The
+  boot value keeps a restarted sender's sequence from colliding
+  with pairs receivers still hold. Identical text sent twice is
+  two messages with different msgids and displays twice. This
+  follows IP Messenger, whose packets carry a packet number and
+  whose receiver caches seen packets.
+- Compatibility: the legacy form `OM1|<nick>|<text>` (no msgid
+  field) is still accepted and displayed; it cannot be
+  deduplicated. A legacy body literally beginning
+  `#<16 hex digits>|` would be read as a msgid field - accepted
+  as vanishingly unlikely in typed chat. Conversely, a legacy
+  client receiving the new form displays `#<msgid>|<text>` as
+  the body (its parser takes everything after the second
+  separator as text): a cosmetic wart during mixed-version use,
+  chosen over a new packet tag, which legacy clients would
+  print as a raw unknown packet and would also stop them
+  learning the sender's presence from chat.
 - Receivers must ignore packets that do not start with `OM1|` or have
   no second separator, and must not assume the packet is NUL
   terminated on the wire (length is the UDP datagram length).
