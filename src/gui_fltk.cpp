@@ -42,6 +42,38 @@
   #include <windows.h>
 #endif
 
+#if defined(__APPLE__)
+  #include "workdir_fallback.h"
+  #include <limits.h>
+  #include <unistd.h>
+
+/* A .app launched from Finder starts with "/" as its working
+   directory, where received files and the demo file cannot be
+   written. Move to ~/Downloads (or $HOME) in that case; a
+   normal writable working directory is left alone. */
+static void fix_working_directory(void) {
+  char cwd[PATH_MAX];
+  char target[PATH_MAX];
+  const char *home = getenv("HOME");
+  int downloads_writable = 0;
+  if (home && home[0]) {
+    char downloads[PATH_MAX];
+    if (snprintf(downloads, sizeof(downloads), "%s/Downloads",
+                 home) < (int)sizeof(downloads)) {
+      downloads_writable = access(downloads, W_OK) == 0;
+    }
+  }
+  if (omni_workdir_fallback(getcwd(cwd, sizeof(cwd)),
+                            access(".", W_OK) == 0,
+                            home, downloads_writable,
+                            target, sizeof(target))) {
+    if (chdir(target) != 0) {
+      /* Nowhere better to go; downloads will report the error. */
+    }
+  }
+}
+#endif
+
 /* ---------------- encoding boundary ---------------- */
 
 #if defined(_WIN32)
@@ -234,6 +266,9 @@ static void set_platform_font() {
 }
 
 int main(int argc, char **argv) {
+#if defined(__APPLE__)
+  fix_working_directory();
+#endif
   const char *nick = NULL;
   int port = 24250;
   const char *bcast = NULL; /* NULL: core auto-selects the subnet broadcast */
