@@ -2938,3 +2938,60 @@ concerns raised the same day:
 
 Unverified, as before: picker mouse operation and real
 X68000 hardware.
+
+## 2026-12-27 - macOS GUI packaged as omnimsg.app
+
+The macOS GUI now ships as an application bundle. The zip
+holds omnimsg.app (universal GUI), the console binary,
+README.md and FLTK-LICENSE.txt, packed with ditto so the
+bundle signature survives.
+
+- packaging/macos/make_app.sh assembles the bundle:
+  Info.plist from packaging/macos/Info.plist (bundle
+  identifier io.github.renatus-novus-x.omnimsg,
+  LSMinimumSystemVersion 10.13, NSLocalNetworkUsageDescription
+  for the local-network permission prompt, version substituted
+  from the tag; non-version builds get 0.0.0), omnimsg.icns
+  generated from assets/PNG via iconutil (the 512@2x entry is
+  upscaled from the 512px PNG; there is no 1024px source),
+  ad-hoc codesign with --verify --deep --strict. No Developer
+  ID and no notarization: first launch of a downloaded copy
+  needs right-click > Open, and each build's new ad-hoc
+  signature voids the previous build's firewall allowance.
+- macos.yml assembles and verifies the bundle on every push;
+  release.yml packages it.
+- Finder launches start with "/" as the working directory,
+  where received files cannot be written. The macOS GUI now
+  moves to ~/Downloads (or $HOME) when the working directory
+  is "/" or not writable (src/workdir_fallback.h, pure
+  decision function, tests/test_workdir.c; 10 host tests
+  pass). Console and other platforms unchanged.
+- CI green: windows 52092051873, ubuntu 52092051795,
+  macos 52092051700 (bundle assembly included).
+- Release rehearsal on release-verify/v0.1.5-test (run
+  52093020686): windows/macos/ubuntu/x68000 all passed,
+  release job skipped as designed. The macos artifact was
+  inspected: dist/omnimsg.app with Info.plist (version
+  0.0.0 placeholder), universal omnimsg-gui, omnimsg.icns
+  (509,902 bytes), _CodeSignature; console binary, README
+  and FLTK-LICENSE.txt beside it; no bare omnimsg-gui.
+- Real Mac (Intel Mac mini) check: the rehearsal .app was
+  copied over, codesign --verify and plutil -lint passed,
+  `open` launched it, its working directory was
+  ~/Downloads (fallback working) and UDP 24250 was bound.
+  A demo-mode pair against the Windows GUI (rehearsal
+  build) completed: demo-hello.txt was created in
+  ~/Downloads (165 bytes) and Windows received it
+  byte-identical (SHA-256
+  eea588b39f779b7c629f8939de2eee3aa1d0b2e21212bba62932686403154869
+  on both sides). Test processes and files were cleaned up.
+
+Unverified: Finder double-click by hand, the Gatekeeper
+dialog on a quarantined download, the local-network
+permission dialog's first appearance (launch was over SSH),
+Apple Silicon execution (arm64 slice present, Intel only
+verified), and a file received into ~/Downloads by the
+.app itself (the Mac was the demo initiator; its working
+directory and demo-file creation in ~/Downloads are the
+evidence for the receive path). No tag or Release was made;
+this ships with the next release.
