@@ -116,6 +116,11 @@ Download the latest console and GUI binaries from [GitHub Releases](https://gith
 - X68000 (Human68k console and SX-Window)
 - NetBSD/x68k (console and FLTK GUI, Japanese font bundled)
 
+The macOS GUI is `omnimsg.app`; double-click to launch it. It is
+not notarized, so the first launch needs right-click > Open.
+macOS asks for local-network permission on first launch. When
+launched from Finder, received files are saved to `~/Downloads`.
+
 Build
 -----
 Windows / macOS / Linux:
