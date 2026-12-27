@@ -5,7 +5,8 @@
 #
 # Assets produced:
 #   omnimsg-windows-x64-<tag>.zip      omnimsg.exe + omnimsg-gui.exe
-#   omnimsg-macos-universal-<tag>.zip  omnimsg + omnimsg-gui (x86_64+arm64)
+#   omnimsg-macos-universal-<tag>.zip  omnimsg.app (GUI, x86_64+arm64,
+#                                      ad-hoc signed) + omnimsg console
 #   omnimsg-ubuntu-x64-<tag>.zip       omnimsg + omnimsg-gui
 #   omnimsg-x68000-<tag>.zip           omnimsg.x (Human68k console)
 #                                      + omnimsg-sx.x (SX-Window)
@@ -167,12 +168,19 @@ jobs:
           lipo build/omnimsg-gui -verify_arch x86_64 arm64
           ./build/omnimsg --help </dev/null
 
+      # GUI ships as omnimsg.app (packaging/macos/make_app.sh:
+      # Info.plist, generated .icns, ad-hoc signature); the
+      # console binary stays beside it. ditto, not zip, so the
+      # bundle signature survives packaging.
       - name: Package
         run: |
           mkdir dist
-          cp build/omnimsg build/omnimsg-gui README.md dist/
+          cp build/omnimsg README.md dist/
           cp "fltk-${FLTK_VERSION}/COPYING" dist/FLTK-LICENSE.txt
-          zip -r "omnimsg-macos-universal-${TAG}.zip" dist
+          sh packaging/macos/make_app.sh build/omnimsg-gui \
+            "${TAG#v}" dist/omnimsg.app
+          ditto -c -k --keepParent dist \
+            "omnimsg-macos-universal-${TAG}.zip"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

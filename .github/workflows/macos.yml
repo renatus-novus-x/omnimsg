@@ -47,3 +47,12 @@ jobs:
         test -x build/omnimsg
         test -x build/omnimsg-gui
         ./build/omnimsg --help
+
+    # Assemble and verify the .app bundle exactly as the
+    # release job does, so bundle breakage is caught per push.
+    - name: Assemble omnimsg.app
+      run: |
+        sh packaging/macos/make_app.sh build/omnimsg-gui \
+          0.0.0 build/omnimsg.app
+        plutil -p build/omnimsg.app/Contents/Info.plist
+        codesign -dv build/omnimsg.app

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: packaging/macos/make_app.sh substitutes @VERSION@. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Omni Messenger</string>
+	<key>CFBundleDisplayName</key>
+	<string>Omni Messenger</string>
+	<key>CFBundleExecutable</key>
+	<string>omnimsg-gui</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.renatus-novus-x.omnimsg</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>CFBundleIconFile</key>
+	<string>omnimsg.icns</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>10.13</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Omni Messenger uses the local network to find other Omni Messenger users on the same LAN and to exchange chat messages and files with them. It does not connect to the internet.</string>
+</dict>
+</plist>
