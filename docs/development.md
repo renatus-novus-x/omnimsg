@@ -3123,3 +3123,58 @@ hardware.
   failed), so dedupe display in the guest is unverified.
 - CI: windows 52146499428, ubuntu 52146499468, macos
   52146499482 all success.
+
+## 2026-12-28 - v0.1.5 release (all platforms)
+
+User-ordered release of main 3bb7a38: macOS .app packaging
+(first release where release.yml builds it natively) and chat
+message-ID deduplication. SXREF repin checked and declined:
+fresh checkouts at the pin 42b57dc and at elf2x68k-sx main
+34b3092 (13 ahead) produced omnimsg-sx.x of 114,650 bytes
+(md5 7ff9c4ae...) and 114,640 bytes (md5 527f7c6a...)
+respectively - not byte-identical, so the pin stays.
+(Note: sx/build_sx.sh reuses an existing .sxbuild checkout
+regardless of SXREF; the comparison used fresh SXDIRs.)
+
+Rehearsal on release-verify/v0.1.5 (run 52156933025): all
+four build jobs success, release job skipped. macOS artifact
+inspected: dist/omnimsg.app (plist version 0.0.0 placeholder
+on rehearsal, icns small entries ic04/ic05 with no
+icp4/icp5, universal x86_64+arm64, exec bits) + console
+omnimsg + README.md + FLTK-LICENSE.txt, no bare omnimsg-gui.
+
+Tag v0.1.5 (annotated, on 3bb7a38) pushed; release run
+52157409076 first failed with the macos job cancelled while
+queued (~15 min, runner scarcity, same as 2026-12-24);
+rerunning the failed job succeeded and published the
+release. Assets: windows 537,972 / macos 1,216,813 /
+ubuntu 426,497 / x68000 123,937 bytes. Release notes
+rewritten EN+JA (dedupe, .app, legacy "#<msgid>|" body
+prefix compatibility note, unverified list).
+
+NetBSD zip attached manually: guest binaries from the
+2026-12-28 dedupe verification (console 46,028 bytes
+SHA-256 43e6fe0c..., GUI 69,404 bytes SHA-256 d6aff253...,
+NetBSD 11.1 m68k ELF) packaged with netbsd/make_package.sh
+as omnimsg-netbsd-x68k-v0.1.5.zip (13,699,903 bytes,
+SHA-256 9ea8343c...) and uploaded; five assets total.
+
+Post-release recipient check: macOS asset re-downloaded
+(SHA-256 aaa04766...), plist version 0.1.5, exec bits,
+copied to the Intel Mac mini, codesign --verify --deep
+--strict OK, launched with open (process up, UDP 24250
+bound), then closed. Live new-to-new dedupe check with the
+release console builds on test port 24261: Windows PC
+--send twice with identical text, Mac receiver logged
+exactly two lines (duplicate arrival itself not
+independently proven in this run; injection tests above
+cover that). Test files removed from both machines. A
+pre-existing RECVTEST console process on the Mac (port
+24260, not from this work) was left untouched.
+
+Unverified: Windows GUI -> macOS GUI single display with
+both on v0.1.5 (console-to-console verified instead),
+SX/NetBSD receive display, real X68000 hardware,
+Gatekeeper dialog on quarantined download, Apple Silicon
+execution. The release-verify/v0.1.5 branch is kept,
+following the v0.1.0/v0.1.4 precedent.
