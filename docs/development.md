@@ -3091,3 +3091,35 @@ Unverified: Windows GUI sender to macOS GUI receiver with
 both on the new build (the reporter's exact setup; needs a
 release or a hand-deployed Windows build), real X68000
 hardware.
+
+### Cross-platform verification (2026-12-28, user instruction)
+
+- macOS (Intel Mac mini, console build of current main, test
+  port 24260): same-msgid packet injected via broadcast and
+  both interface unicasts displayed once; legacy packet
+  injected twice displayed three times (the broadcast itself
+  arrived twice - the original bug, still visible for legacy
+  senders); same text sent twice via --send displayed twice.
+- Windows (DESKTOP-KC4KPMK, MSVC console build, test port
+  24260): presence fast reply once, no second reply for a
+  known peer; legacy packet via 3 paths count=3; same msgid
+  via 4 paths count=1; different msgid displayed; same text
+  via --send twice count=2. Receiver stopped, port free.
+- Ubuntu: CI build green (console+GUI); VM sandbox blocks
+  outbound sendto() even to loopback, so no in-VM injection
+  test - the shared core path is the one verified on macOS
+  and Windows, plus the host unit tests.
+- SX-Window: fresh HD image with the new omnimsg-sx.x booted
+  in VM pix68k + INETD; window up, online, self member
+  SX-Window(192.168.11.22), Attach... button present
+  (screenshot omnimsg-sx-dedupe-main-20261228.png). Peer chat
+  injection into the guest was not done: the VM guest is not
+  on the LAN (echo link), and the Windows pix68k route was
+  not run this time.
+- NetBSD/x68k: guest build of current main succeeded for
+  console (46,028 bytes) and GUI (69,404 bytes), receiver
+  started in the guest; injected packets did not reach it
+  (guest behind NAT at 10.0.2.15, LAN injection and ping
+  failed), so dedupe display in the guest is unverified.
+- CI: windows 52146499428, ubuntu 52146499468, macos
+  52146499482 all success.
