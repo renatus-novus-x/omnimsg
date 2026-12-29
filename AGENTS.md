@@ -145,6 +145,10 @@ cc -std=c99 -Wall -Wextra -Isrc tests/test_msg_dedupe.c -o test_msg_dedupe
 # TCP file transfer end-to-end over loopback (run in a scratch dir):
 cc -std=c99 -Wall -Wextra -Isrc tests/test_filetransfer.c -o test_filetransfer
 ./test_filetransfer
+
+# Non-blocking transfer state machine (run in a scratch dir):
+cc -std=c99 -Wall -Wextra -Isrc tests/test_transfer_nb.c -o test_transfer_nb
+./test_transfer_nb
 ```
 
 - Distinguish "cross-compile succeeded" from "ran on real hardware".

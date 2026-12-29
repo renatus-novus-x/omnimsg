@@ -14,6 +14,7 @@
   Exit status 0 means every case passed.
 */
 
+#define OMNI_CORE_TEST_HOOKS 1
 #define main omnimsg_app_main
 #include "../src/omni_core.c"
 #undef main
