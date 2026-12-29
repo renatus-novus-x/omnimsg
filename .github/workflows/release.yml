@@ -94,8 +94,13 @@ jobs:
         shell: pwsh
         timeout-minutes: 10
         run: |
+          # Version resource metadata (product name/version) is
+          # required for SignPath signing; derive it from the tag.
+          $version = $env:TAG -replace '^v', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { $version = '0.0.0' }
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_PREFIX_PATH="$PWD/fltk-install" `
+            -DOMNI_VERSION="$version" `
             -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           cmake --build build --config Release -j
           if (-not (Test-Path build/Release/omnimsg.exe)) { throw "omnimsg.exe missing" }
@@ -109,11 +114,67 @@ jobs:
           }
           Write-Host "CRT check OK: no dynamic VC++ runtime imports"
 
+      # Code signing via SignPath Foundation (free for OSS; see
+      # docs/signpath-application.md). Inactive until the
+      # SIGNPATH_ORG_ID repository variable and the
+      # SIGNPATH_API_TOKEN secret are set after approval.
+      # Signing runs only for real releases (tag push or manual
+      # run on an existing tag), never for release-verify
+      # rehearsals: every signing request needs manual approval
+      # in SignPath, so rehearsals must not consume one.
+      - name: Stage unsigned executables for signing
+        if: vars.SIGNPATH_ORG_ID != '' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force unsigned | Out-Null
+          Copy-Item build/Release/omnimsg.exe, build/Release/omnimsg-gui.exe unsigned/
+
+      - name: Upload unsigned artifact
+        id: upload-unsigned
+        if: vars.SIGNPATH_ORG_ID != '' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omnimsg-windows-unsigned-${{ env.TAG }}
+          if-no-files-found: error
+          path: unsigned/*.exe
+
+      - name: Signing version parameter
+        id: signver
+        if: vars.SIGNPATH_ORG_ID != '' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+        shell: pwsh
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Sign with SignPath
+        if: vars.SIGNPATH_ORG_ID != '' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: omnimsg
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: windows-executables
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          # Manual approval in SignPath gates completion; allow
+          # up to an hour for the approver to act.
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+          parameters: |
+            version: ${{ toJSON(steps.signver.outputs.version) }}
+
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item build/Release/omnimsg.exe, build/Release/omnimsg-gui.exe, README.md dist/
+          if ((Test-Path signed/omnimsg.exe) -and (Test-Path signed/omnimsg-gui.exe)) {
+            Write-Host "Packaging SignPath-signed executables"
+            Copy-Item signed/omnimsg.exe, signed/omnimsg-gui.exe dist/
+          } else {
+            Copy-Item build/Release/omnimsg.exe, build/Release/omnimsg-gui.exe dist/
+          }
+          Copy-Item README.md dist/
           Copy-Item "fltk-${env:FLTK_VERSION}/COPYING" dist/FLTK-LICENSE.txt
           Compress-Archive -Path dist/* `
             -DestinationPath "omnimsg-windows-x64-${env:TAG}.zip"
