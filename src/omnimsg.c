@@ -79,7 +79,8 @@ static void usage(const char *prog) {
     "  /members\n"
     "  /files\n"
     "  /send <path>         broadcast file offer (TCP on UDP+1)\n"
-    "  /get <id>            download offered file\n",
+    "  /get <id>            download offered file\n"
+    "  /cancel              cancel the in-progress download\n",
     app);
 }
 
@@ -164,14 +165,38 @@ static void cb_notice(void *ud, const char *msg) {
   fflush(stdout);
 }
 
-static void cb_progress(void *ud, uint64_t done, uint64_t total) {
-  (void)ud;
-  printf("\r[info] %llu / %llu bytes",
-         (unsigned long long)done, (unsigned long long)total);
+/* Progress is printed on its own line, throttled to whole
+   percent changes, so chat arriving mid-transfer (printed
+   through print_incoming with prompt redraw) stays readable
+   and the console is never flooded per chunk. */
+static void print_progress(const char *verb, uint64_t done, uint64_t total,
+                           int *last_pct) {
+  int pct = total ? (int)(done * 100 / total) : 100;
+  if (pct == *last_pct && done < total) {
+    return;
+  }
+  *last_pct = pct;
+  printf("\n[info] %s: %d%% (%llu / %llu bytes)\n> %s",
+         verb, pct, (unsigned long long)done,
+         (unsigned long long)total, g_inbuf);
   fflush(stdout);
   if (done >= total) {
-    printf("\n");
+    *last_pct = -1;
   }
+}
+
+static void cb_progress(void *ud, uint64_t done, uint64_t total) {
+  static int last_pct = -1;
+  (void)ud;
+  g_inbuf[g_inlen] = '\0';
+  print_progress("receiving", done, total, &last_pct);
+}
+
+static void cb_upload_progress(void *ud, uint64_t done, uint64_t total) {
+  static int last_pct = -1;
+  (void)ud;
+  g_inbuf[g_inlen] = '\0';
+  print_progress("sending", done, total, &last_pct);
 }
 
 /* Key-by-key input path (X68000) with local echo. Windows uses
@@ -465,7 +490,7 @@ static void handle_user_line(const char *line) {
   }
 
   if (strcmp(line, "/help") == 0) {
-    printf("Commands:\n  /quit\n  /help\n  /members\n  /files\n  /send <path>\n  /get <id>\n");
+    printf("Commands:\n  /quit\n  /help\n  /members\n  /files\n  /send <path>\n  /get <id>\n  /cancel\n");
     printf("> ");
     return;
   }
@@ -496,7 +521,19 @@ static void handle_user_line(const char *line) {
     const char *idstr = line + 5;
     while (*idstr == ' ') idstr++;
     uint32_t id = (uint32_t)strtoul(idstr, NULL, 10);
+    /* Starts the download; it advances from the poll loop
+       while chat keeps flowing (on X68000 it runs to
+       completion here). Progress and completion arrive
+       through the callbacks. */
     (void)omni_core_get(id);
+    printf("> ");
+    return;
+  }
+
+  if (strcmp(line, "/cancel") == 0) {
+    if (omni_core_cancel_download() != 0) {
+      printf("\n[info] no download in progress\n");
+    }
     printf("> ");
     return;
   }
@@ -574,6 +611,7 @@ int main(int argc, char **argv) {
     cb.on_offer = cb_offer;
     cb.on_notice = cb_notice;
     cb.on_download_progress = cb_progress;
+    cb.on_upload_progress = cb_upload_progress;
     cb.ud = NULL;
 
     rc = omni_core_init(&cfg, &cb);
@@ -604,7 +642,7 @@ int main(int argc, char **argv) {
   printf("  broadcast : %s\n", omni_core_broadcast_summary());
   printf("  file TCP  : %u\n", (unsigned)(port + 1));
   printf("\nType a message and press Enter to broadcast.\n");
-  printf("Commands: /quit, /help, /files, /send <path>, /get <id>\n\n");
+  printf("Commands: /quit, /help, /files, /send <path>, /get <id>, /cancel\n\n");
 
 #if !defined(__human68k__)
   int old_stdin_flags = -1;

@@ -31,7 +31,21 @@
 #include <FL/Fl_Input.H>
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Box.H>
-#include <FL/Fl_Native_File_Chooser.H>
+#if defined(__linux__)
+  /* FLTK 1.3.11's native chooser probes GTK for the GDK2
+     symbol gdk_x11_drawable_get_xid, which does not exist in
+     GTK 3: every use prints "undefined symbol" to stderr and
+     falls back to FLTK's own chooser anyway (fixed upstream
+     after 1.3.11, the last 1.3.x release). Use FLTK's chooser
+     directly on Linux. */
+  #include <FL/Fl_File_Chooser.H>
+#else
+  #include <FL/Fl_Native_File_Chooser.H>
+#endif
+#include <FL/fl_draw.H>
+#if defined(OMNI_HAVE_FONTCONFIG)
+  #include <fontconfig/fontconfig.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -110,6 +124,29 @@ static Fl_Box *g_status = NULL;
 
 static uint32_t g_latest_offer_id = 0;
 static std::string g_my_nick_disp;
+static int g_downloading = 0;
+
+/* Truncate a UTF-8 label with an ellipsis so it fits maxw
+   pixels in the current label font. Fl_Box does not clip its
+   label to the widget, so a long file name in the offer bar
+   used to run underneath the Get button. */
+static std::string fit_label(const std::string &text, int maxw) {
+  fl_font(FL_HELVETICA, 14);
+  if (fl_width(text.c_str()) <= maxw) {
+    return text;
+  }
+  std::string out = text;
+  while (!out.empty() &&
+         fl_width((out + "...").c_str()) > maxw) {
+    /* Drop one UTF-8 character (never split a sequence). */
+    size_t n = out.size() - 1;
+    while (n > 0 && (out[n] & 0xC0) == 0x80) {
+      n--;
+    }
+    out.erase(n);
+  }
+  return out + "...";
+}
 
 static void log_append(const std::string &line) {
   g_logbuf->append(line.c_str());
@@ -156,12 +193,16 @@ static void refresh_offers() {
   const omni_offer_info *o = omni_core_offer_at(n - 1);
   if (!o) return;
   g_latest_offer_id = o->id;
-  static char buf[1024];
+  char buf[1024];
   snprintf(buf, sizeof(buf), "Offered by %s: %s (%llu bytes)  [id=%u]",
            to_display(o->nick).c_str(), to_display(o->name).c_str(),
            (unsigned long long)o->size, (unsigned)o->id);
-  g_offer_label->copy_label(buf);
-  g_get_btn->activate();
+  /* Ellipsize before the Get button: the label box is 430 px
+     wide and Fl_Box would otherwise draw past it. */
+  g_offer_label->copy_label(fit_label(buf, 426).c_str());
+  if (!g_downloading) {
+    g_get_btn->activate();
+  }
 }
 
 /* ---------------- core callbacks ---------------- */
@@ -187,14 +228,30 @@ static void cb_offer(void *, const omni_offer_info *o) {
 
 static void cb_notice(void *, const char *msg) {
   log_append(to_display(msg));
-  g_status->copy_label(to_display(msg).c_str());
+  g_status->copy_label(fit_label(to_display(msg), 696).c_str());
 }
 
 static void cb_progress(void *, uint64_t done, uint64_t total) {
-  static char buf[128];
-  snprintf(buf, sizeof(buf), "Receiving: %llu / %llu bytes",
-           (unsigned long long)done, (unsigned long long)total);
+  char buf[160];
+  unsigned pct = total ? (unsigned)(done * 100 / total) : 100;
+  snprintf(buf, sizeof(buf), "Receiving: %u%% (%llu / %llu bytes)",
+           pct, (unsigned long long)done, (unsigned long long)total);
   g_status->copy_label(buf);
+}
+
+static void cb_upload_progress(void *, uint64_t done, uint64_t total) {
+  char buf[160];
+  unsigned pct = total ? (unsigned)(done * 100 / total) : 100;
+  snprintf(buf, sizeof(buf), "Sending: %u%% (%llu / %llu bytes)",
+           pct, (unsigned long long)done, (unsigned long long)total);
+  g_status->copy_label(buf);
+}
+
+static void cb_download_complete(void *, uint32_t, int result) {
+  g_downloading = 0;
+  g_get_btn->label("Get");
+  g_status->label(result == 0 ? "Ready" : "Download failed");
+  refresh_offers();
 }
 
 static void cb_peers(void *) {
@@ -221,19 +278,37 @@ static void on_send_btn(Fl_Widget *, void *) { do_send(); }
 static void on_input_enter(Fl_Widget *, void *) { do_send(); }
 
 static void on_get_btn(Fl_Widget *, void *) {
+  if (g_downloading) {
+    /* The button reads "Cancel" while a download runs. */
+    (void)omni_core_cancel_download();
+    return;
+  }
   if (g_latest_offer_id == 0) return;
-  g_status->label("Downloading...");
-  Fl::check();
-  (void)omni_core_get(g_latest_offer_id);
-  g_status->label("Ready");
+  if (omni_core_get(g_latest_offer_id) == 0) {
+    /* The transfer now runs from the pump timer; the window
+       stays responsive and chat keeps flowing. */
+    g_downloading = 1;
+    g_get_btn->label("Cancel");
+    g_status->label("Downloading...");
+  }
 }
 
 static void on_offer_btn(Fl_Widget *, void *) {
+#if defined(__linux__)
+  Fl_File_Chooser fc(".", NULL, Fl_File_Chooser::SINGLE,
+                     "Choose a file to offer");
+  fc.show();
+  while (fc.shown()) {
+    Fl::wait();
+  }
+  const char *path = fc.value();
+#else
   Fl_Native_File_Chooser fc;
   fc.title("Choose a file to offer");
   fc.type(Fl_Native_File_Chooser::BROWSE_FILE);
   if (fc.show() != 0) return;
   const char *path = fc.filename();
+#endif
   if (!path || !path[0]) return;
   std::string core_path = to_core(path);
   if (omni_core_send_offer(core_path.c_str(), NULL) < 0) {
@@ -249,7 +324,9 @@ static void pump(void *) {
   if (g_demo_on) {
     omni_demo_tick(&g_demo);
   }
-  Fl::repeat_timeout(0.05, pump);
+  /* Pump faster while a transfer is in progress so its
+     bounded steps are not throttled by the idle rate. */
+  Fl::repeat_timeout(omni_core_transfer_active() ? 0.005 : 0.05, pump);
 }
 
 static void set_platform_font() {
@@ -291,6 +368,14 @@ int main(int argc, char **argv) {
   /* No --nick: pass NULL and let the core default to the host
      name (not the user account name). */
 
+#if defined(OMNI_HAVE_FONTCONFIG)
+  /* FLTK's Xft font loading touches fontconfig patterns
+     without initializing fontconfig first, which newer
+     fontconfig versions warn about ("using without calling
+     FcInit()"). Initialize it ourselves; harmless when FLTK
+     or Xft would have done it later. */
+  (void)FcInit();
+#endif
   set_platform_font();
 
   omni_config cfg;
@@ -310,7 +395,9 @@ int main(int argc, char **argv) {
   cb.on_offer = cb_offer;
   cb.on_notice = cb_notice;
   cb.on_download_progress = cb_progress;
+  cb.on_upload_progress = cb_upload_progress;
   cb.on_peers_changed = cb_peers;
+  cb.on_download_complete = cb_download_complete;
 
   if (demo) {
     /* Demo mode: register the driver's wrapper callbacks; the

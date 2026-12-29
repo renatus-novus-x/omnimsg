@@ -463,6 +463,30 @@ static void cb_notice(void *ud, const char *msg)
 		append_log(msg);
 }
 
+/* Transfer progress on the status line. On X68000 the
+   transfer runs inside the core call, so this only marks
+   the status region dirty; the percentage becomes visible
+   at the next repaint (the transfer itself is the wait).
+   Kept anyway so the final state and any future
+   non-blocking path show progress in the same place. */
+static void cb_progress(void *ud, uint64_t done, uint64_t total)
+{
+	char line[LINE_MAX];
+	(void)ud;
+	snprintf(line, sizeof(line), "receiving: %u%%",
+	         total ? (unsigned)(done * 100 / total) : 100u);
+	set_status(line);
+}
+
+static void cb_upload_progress(void *ud, uint64_t done, uint64_t total)
+{
+	char line[LINE_MAX];
+	(void)ud;
+	snprintf(line, sizeof(line), "sending: %u%%",
+	         total ? (unsigned)(done * 100 / total) : 100u);
+	set_status(line);
+}
+
 static void cb_peers(void *ud)
 {
 	int n, maxscroll;
@@ -628,6 +652,8 @@ BOOLEAN init(ComVal *pcv)
 	cb.on_chat = cb_chat;
 	cb.on_offer = cb_offer;
 	cb.on_notice = cb_notice;
+	cb.on_download_progress = cb_progress;
+	cb.on_upload_progress = cb_upload_progress;
 	cb.on_peers_changed = cb_peers;
 	cb.ud = NULL;
 
@@ -948,19 +974,37 @@ void updateEvent(ComVal *pcv)
 static void draw_str_clipped(const char *s, int maxw)
 {
 	char buf[LINE_MAX];
-	int w = 0, o = 0;
+	const char *p;
+	int w = 0, o = 0, total = 0, limit;
 
-	while (s[0] && o < LINE_MAX - 3) {
+	/* Measure first: when the string does not fit, reserve
+	   three cells for an ellipsis so truncation is visible
+	   instead of the text running into the next widget
+	   (the status line's "Attach..." button). */
+	for (p = s; p[0]; ) {
+		unsigned char c = (unsigned char) p[0];
+		int dbl = (c >= 0x81 && c <= 0x9f) || c >= 0xe0;
+		total += dbl ? 2 : 1;
+		p += dbl && p[1] ? 2 : 1;
+	}
+	limit = (total > maxw) ? maxw - 3 : maxw;
+
+	while (s[0] && o < LINE_MAX - 4) {
 		unsigned char c = (unsigned char) s[0];
 		int dbl = (c >= 0x81 && c <= 0x9f) || c >= 0xe0;
 		int cw = dbl ? 2 : 1;
-		if (w + cw > maxw)
+		if (w + cw > limit)
 			break;
 		buf[o++] = s[0];
 		if (dbl && s[1])
 			buf[o++] = s[1];
 		s += dbl ? 2 : 1;
 		w += cw;
+	}
+	if (total > maxw) {
+		buf[o++] = '.';
+		buf[o++] = '.';
+		buf[o++] = '.';
 	}
 	buf[o] = '\0';
 	GMDrawStrZ(buf);
