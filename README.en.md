@@ -64,7 +64,12 @@ Interactive commands:
   /get <id>            download an offered file (saved as recv_<name>,
                        on X68000 as R<name><number> in 8.3 form,
                        never overwriting an existing file)
+  /cancel              cancel the in-progress download
 ```
+
+Chat and presence keep flowing during a transfer (except on
+X68000). Progress is shown as a percentage; in the GUI the Get
+button becomes Cancel while a download runs.
 On X68000, /send serves one receiver without opening a TCP listener:
 the offer is broadcast with port 0, and when a receiver downloads,
 it asks the X68000 to connect out to it instead (reverse-fetch);
