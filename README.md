@@ -96,6 +96,14 @@ GUI 版には、2台の端末でチャットとファイル転送を自動実演
 
 Windows 版は現在コード署名を行っていないため、スマート アプリ コントロールが有効な Windows 11 では起動がブロックされる場合があります（署名の申請準備中です）。セキュリティ機能のため、無効化はおすすめしません。
 
+代替として、WSL（Windows Subsystem for Linux）上の Ubuntu で Ubuntu 版を動かすこともできます。ただし WSL2 の既定の NAT 方式では LAN のブロードキャストが届かず、他の端末を見つけられません。Windows 11 では、ミラーモードにすると WSL が LAN と同じネットワークに見えるようになります。PowerShell で次を実行して設定し、`wsl --shutdown` の後に Ubuntu を起動し直してください。
+
+```powershell
+Set-Content -Path "$env:USERPROFILE\.wslconfig" -Value "[wsl2]`nnetworkingMode=mirrored"
+```
+
+WSL の Ubuntu では GUI 版に Xft ライブラリと日本語フォントが別途必要な場合があります（`sudo apt install libxft2 fonts-noto-cjk`）。コンソール版はそのまま動きます。
+
 macOS 版の GUI は `omnimsg.app` です。ダブルクリックで起動できます。公証（notarization）を行っていないため、初回は右クリック→「開く」が必要です。初回起動時にローカルネットワークへのアクセス許可を求められます。Finder から起動した場合、受信したファイルは `~/Downloads` に保存されます。
 
 ビルド

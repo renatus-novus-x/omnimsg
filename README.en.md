@@ -121,6 +121,21 @@ Control on Windows 11 may block them from starting (a signing
 application is in preparation). It is a security feature, so we
 do not recommend disabling it.
 
+As an alternative, the Ubuntu build runs under WSL (Windows
+Subsystem for Linux). WSL2 uses NAT networking by default, which
+does not pass LAN broadcasts, so other machines would not be
+found. On Windows 11, mirrored networking makes WSL appear on
+the same network as the LAN. Configure it from PowerShell, then
+run `wsl --shutdown` and start Ubuntu again:
+
+```powershell
+Set-Content -Path "$env:USERPROFILE\.wslconfig" -Value "[wsl2]`nnetworkingMode=mirrored"
+```
+
+Under WSL Ubuntu the GUI may additionally need the Xft library
+and a Japanese font (`sudo apt install libxft2 fonts-noto-cjk`);
+the console version runs as is.
+
 The macOS GUI is `omnimsg.app`; double-click to launch it. It is
 not notarized, so the first launch needs right-click > Open.
 macOS asks for local-network permission on first launch. When
