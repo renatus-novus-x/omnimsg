@@ -102,6 +102,13 @@ Windows 版は現在コード署名を行っていないため、スマート �
 Set-Content -Path "$env:USERPROFILE\.wslconfig" -Value "[wsl2]`nnetworkingMode=mirrored"
 ```
 
+ミラーモードでは WSL への受信が Windows 側ファイアウォールで止められるため、管理者 PowerShell で受信許可も追加してください（UDP 24250 が在席・チャット、TCP 24251 がファイル転送用です）。
+
+```powershell
+New-NetFirewallRule -DisplayName "omnimsg UDP" -Direction Inbound -Protocol UDP -LocalPort 24250 -Action Allow -Profile Private
+New-NetFirewallRule -DisplayName "omnimsg TCP" -Direction Inbound -Protocol TCP -LocalPort 24251 -Action Allow -Profile Private
+```
+
 WSL の Ubuntu では GUI 版に Xft ライブラリと日本語フォントが別途必要な場合があります（`sudo apt install libxft2 fonts-noto-cjk`）。コンソール版はそのまま動きます。
 
 macOS 版の GUI は `omnimsg.app` です。ダブルクリックで起動できます。公証（notarization）を行っていないため、初回は右クリック→「開く」が必要です。初回起動時にローカルネットワークへのアクセス許可を求められます。Finder から起動した場合、受信したファイルは `~/Downloads` に保存されます。

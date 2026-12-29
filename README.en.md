@@ -132,6 +132,16 @@ run `wsl --shutdown` and start Ubuntu again:
 Set-Content -Path "$env:USERPROFILE\.wslconfig" -Value "[wsl2]`nnetworkingMode=mirrored"
 ```
 
+In mirrored mode the Windows firewall blocks inbound traffic to
+WSL, so also add inbound allow rules from an administrator
+PowerShell (UDP 24250 for presence and chat, TCP 24251 for file
+transfer):
+
+```powershell
+New-NetFirewallRule -DisplayName "omnimsg UDP" -Direction Inbound -Protocol UDP -LocalPort 24250 -Action Allow -Profile Private
+New-NetFirewallRule -DisplayName "omnimsg TCP" -Direction Inbound -Protocol TCP -LocalPort 24251 -Action Allow -Profile Private
+```
+
 Under WSL Ubuntu the GUI may additionally need the Xft library
 and a Japanese font (`sudo apt install libxft2 fonts-noto-cjk`);
 the console version runs as is.
