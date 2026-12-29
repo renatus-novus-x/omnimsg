@@ -57,6 +57,7 @@
     #include <fcntl.h>
     #include <ifaddrs.h>
     #include <net/if.h>
+    #include <sys/statvfs.h>
   #else
     #include <x68k/dos.h> /* dos_mep/dos_psp, _dos_getpdb (TI query) */
   #endif
@@ -246,6 +247,42 @@ static inline int sock_connect_pending(void) {
   return 0;
 #else
   return errno == EINPROGRESS;
+#endif
+}
+
+/* Free bytes available to this process on the volume holding
+   the current directory (where received files land).
+   Returns 0 and stores the count on success, -1 when the
+   platform cannot report it; callers then proceed without
+   the check, as before. */
+static inline int omni_disk_free_bytes(uint64_t *out) {
+#if defined(_WIN32)
+  ULARGE_INTEGER avail;
+  if (!GetDiskFreeSpaceExA(".", &avail, NULL, NULL)) {
+    return -1;
+  }
+  *out = (uint64_t)avail.QuadPart;
+  return 0;
+#elif defined(__human68k__)
+  /* Human68k _DSKFRE (drive 0 = current drive; the same DOS
+     call is available under SX-Window). free/max are cluster
+     counts, sec is sectors per cluster, byte bytes per
+     sector. */
+  struct dos_freeinf fi;
+  if (_dos_dskfre(0, &fi) < 0) {
+    return -1;
+  }
+  *out = (uint64_t)fi.free * (uint64_t)fi.sec * (uint64_t)fi.byte;
+  return 0;
+#else
+  struct statvfs st;
+  uint64_t unit;
+  if (statvfs(".", &st) != 0) {
+    return -1;
+  }
+  unit = st.f_frsize ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+  *out = (uint64_t)st.f_bavail * unit;
+  return 0;
 #endif
 }
 

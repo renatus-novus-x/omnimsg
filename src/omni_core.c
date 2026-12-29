@@ -1121,6 +1121,24 @@ static int parse_offer_msg(const char *pkt,
 
 #define XFER_STALL_MS 30000
 #define REVSERVE_EOF_WAIT_MS 5000
+
+/* Refuse a download that cannot fit on the receiving volume,
+   before connecting (so a one-shot reverse-fetch offer is not
+   consumed by a download that was never going to fit). When
+   the free space cannot be determined, proceed as before.
+   Returns 0 when the download may start. */
+static int check_disk_space(uint64_t need) {
+  uint64_t avail;
+  if (omni_disk_free_bytes(&avail) != 0) {
+    return 0;
+  }
+  if (need > avail) {
+    noticef("[error] not enough free disk space: need %llu bytes, %llu available",
+            (unsigned long long)need, (unsigned long long)avail);
+    return -1;
+  }
+  return 0;
+}
 #define XFER_PROGRESS_STEP 65536
 
 /* Progress callbacks are throttled to roughly every 64 KiB
@@ -1478,6 +1496,9 @@ static int download_file_pull(const offer_t *o) {
 static int download_file(const offer_t *o) {
   int rc;
   if (!o) return -1;
+  if (check_disk_space(o->size) != 0) {
+    return -1;
+  }
   if (o->tcp_port == 0) {
     /* Receiving a push means accepting a connection, which is
        exactly what this build must never do (see the note at
@@ -1879,6 +1900,9 @@ static void dl_step(void) {
    failure (a notice has been sent; no completion callback
    fires in that case, the caller reports the failure). */
 static int start_download(const offer_t *o) {
+  if (check_disk_space(o->size) != 0) {
+    return -1;
+  }
   memset(&g_dl, 0, sizeof(g_dl));
   g_dl.offer = *o;
   g_dl.sock = INVALID_SOCKET;

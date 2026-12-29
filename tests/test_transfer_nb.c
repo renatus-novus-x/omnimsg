@@ -367,6 +367,17 @@ int main(void) {
     sock_close(ls);
   }
 
+  /* Case 5: a download larger than the free disk space is
+     refused before connecting. */
+  {
+    offer_t o;
+    make_remote_offer(&o, 205, 9, "nb_huge.bin", UINT64_MAX / 2);
+    reset_observers();
+    CHECK(start_download(&o) != 0);
+    CHECK(!download_active());
+    CHECK(g_complete_calls == 0);
+  }
+
   if (failures == 0) {
     printf("test_transfer_nb: all tests passed\n");
     return 0;
