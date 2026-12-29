@@ -118,8 +118,8 @@ Download the latest console and GUI binaries from [GitHub Releases](https://gith
 
 The Windows binaries are not code-signed yet, so Smart App
 Control on Windows 11 may block them from starting (a signing
-application is in preparation). Turning Smart App Control off
-cannot be undone, so we do not recommend disabling it.
+application is in preparation). It is a security feature, so we
+do not recommend disabling it.
 
 The macOS GUI is `omnimsg.app`; double-click to launch it. It is
 not notarized, so the first launch needs right-click > Open.
