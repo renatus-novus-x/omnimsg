@@ -6,7 +6,7 @@ project(omnimsg C CXX)
 # signing). release.yml passes the tag without its leading "v".
 set(OMNI_VERSION "0.0.0" CACHE STRING "Release version, e.g. 0.1.5")
 string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" _omni_ver "${OMNI_VERSION}")
-if (CMAKE_MATCH_1)
+if (_omni_ver)
   set(OMNI_VERSION_MAJOR "${CMAKE_MATCH_1}")
   set(OMNI_VERSION_MINOR "${CMAKE_MATCH_2}")
   set(OMNI_VERSION_PATCH "${CMAKE_MATCH_3}")
