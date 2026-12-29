@@ -3317,3 +3317,54 @@ and the new 30 s stall abort fired correctly, removing the
 partial file. Unverified: X68000 real transfer, SX progress
 visibility, the WSL warning fixes on the user's machine,
 NetBSD GUI build with the new code.
+
+## 2026-12-30 - v0.1.6 release
+
+Released at the user's instruction. Contents since v0.1.5: MIT
+license + code signing policy (SignPath application in
+preparation, Windows still unsigned), Windows exe version
+resources, gated SignPath workflow step, WSL documentation
+(mirrored networking, firewall rules, Private profile),
+non-blocking transfer both directions with progress/Cancel/30 s
+stall timeout (X68000 remains blocking), offer-bar ellipsis,
+Linux font/GTK-chooser warning fixes, free-space check before
+download. Wire protocol unchanged.
+
+Procedure: main clean, CI green, all 12 host tests pass. SXREF
+pin unchanged (42b57dc; upstream main 34b3092 is 13 ahead, pin
+still an ancestor; repin declined per the 2026-12-28 precedent
+because fresh-checkout builds differed). Rehearsal
+release-verify/v0.1.6 (run 52555065142): 4 jobs green, release
+job skipped; artifacts inspected (.app/icns/universal/exec
+bits, Windows version resource present, Ubuntu GUI started
+under Xvfb with no warnings).
+
+First tag attempt exposed a bug: the Windows exes' FileVersion
+was 0.0.0 because CMakeLists tested `if (CMAKE_MATCH_1)`, and
+for 0.x versions the major component "0" is false in CMake, so
+the parsed version was discarded. Fixed in 906c818 (test the
+match result), the just-published release and tag were deleted
+and re-created on the fix, and the release workflow re-ran
+green (run 52557820053). Re-downloaded assets verified: macOS
+plist 0.1.6, Windows FileVersion/ProductVersion 0.1.6 in both
+exes.
+
+Assets: windows 545,319 / macos 1,233,974 / ubuntu 427,000 /
+x68000 125,227 / netbsd 13,704,753 bytes.
+https://github.com/renatus-novus-x/omnimsg/releases/tag/v0.1.6
+
+NetBSD zip attached manually as usual: guest-rebuilt from main
+8678e1b (the 906c818 fix touches only CMakeLists.txt; src/ and
+netbsd/ unchanged) by the NetBSD/x68k chat, console 49,788
+bytes SHA-256 cd5f7bc8..., GUI 76,324 bytes SHA-256
+63afb604..., both NetBSD 11.1 m68k ELF, packaged with
+netbsd/make_package.sh v0.1.6 (font SHA-256 verified).
+Console --help verified in the guest; GUI linked, display not
+verified.
+
+Release notes EN/JA rewritten (changes, Windows unsigned /
+Smart App Control + WSL alternative, protocol unchanged,
+unverified list). Unverified: X68000 real transfer with the
+new code, SX live progress, WSL warning fix on the user's
+machine, NetBSD receive display and GUI display, Gatekeeper
+dialog, Apple Silicon execution.
