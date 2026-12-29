@@ -116,6 +116,11 @@ Download the latest console and GUI binaries from [GitHub Releases](https://gith
 - X68000 (Human68k console and SX-Window)
 - NetBSD/x68k (console and FLTK GUI, Japanese font bundled)
 
+The Windows binaries are not code-signed yet, so Smart App
+Control on Windows 11 may block them from starting (a signing
+application is in preparation). Turning Smart App Control off
+cannot be undone, so we do not recommend disabling it.
+
 The macOS GUI is `omnimsg.app`; double-click to launch it. It is
 not notarized, so the first launch needs right-click > Open.
 macOS asks for local-network permission on first launch. When
@@ -174,6 +179,31 @@ Documentation
 - [Wire protocol](docs/protocol.md)
 - [Development notes](docs/development.md) for implementation status, known issues, and test results
 - [Contributor guide](AGENTS.md) for project rules for contributors and AI assistants
+
+## License
+
+Omni Messenger is released under the [MIT License](LICENSE).
+The GUI statically links [FLTK](https://www.fltk.org/) 1.3
+(LGPL with the FLTK static-linking exception); binary packages
+include its license text as `FLTK-LICENSE.txt`.
+
+## Code signing policy
+
+Windows release binaries are to be code-signed through the
+SignPath Foundation free signing program for open source
+projects (application in preparation; current releases are
+still unsigned).
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)
+
+- Committers and reviewers: renatus-novus-x (sole maintainer;
+  changes from non-committers are reviewed by the maintainer)
+- Approvers: renatus-novus-x
+- Privacy policy: This program will not transfer any
+  information to other networked systems unless specifically
+  requested by the user or the person installing or operating
+  it. (Chat and file transfer go only to peers on the same LAN,
+  as described above; there is no server and no telemetry.)
 
 ## Acknowledgements
 

@@ -94,6 +94,8 @@ GUI 版には、2台の端末でチャットとファイル転送を自動実演
 - X68000（Human68k コンソール / SX-Window）
 - NetBSD/x68k（コンソール / FLTK GUI。日本語フォント同梱）
 
+Windows 版は現在コード署名を行っていないため、スマート アプリ コントロールが有効な Windows 11 では起動がブロックされる場合があります（署名の申請準備中です）。スマート アプリ コントロールをオフにすると元に戻せないため、無効化はおすすめしません。
+
 macOS 版の GUI は `omnimsg.app` です。ダブルクリックで起動できます。公証（notarization）を行っていないため、初回は右クリック→「開く」が必要です。初回起動時にローカルネットワークへのアクセス許可を求められます。Finder から起動した場合、受信したファイルは `~/Downloads` に保存されます。
 
 ビルド
@@ -144,6 +146,21 @@ X68000 での動作
 - [通信仕様](docs/protocol.md)
 - [開発記録](docs/development.md)（実装状況、既知の問題、検証結果）
 - [開発ガイド](AGENTS.md)（開発者と AI アシスタント向けのプロジェクトルール）
+
+## ライセンス
+
+Omni Messenger は [MIT License](LICENSE) で公開しています。
+GUI 版は [FLTK](https://www.fltk.org/) 1.3（LGPL、静的リンク例外付き）を静的リンクしており、配布パッケージには `FLTK-LICENSE.txt` としてそのライセンス文を同梱しています。
+
+## Code signing policy
+
+Windows 版のリリースバイナリは、オープンソース向け無償署名プログラム SignPath Foundation によるコード署名を予定しています（申請準備中。現行リリースは未署名です）。
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)
+
+- Committers and reviewers: renatus-novus-x（単独メンテナ。非コミッターからの変更はメンテナがレビューします）
+- Approvers: renatus-novus-x
+- Privacy policy: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.（チャットとファイル転送は同一 LAN 内の相手とのみ行い、サーバーやテレメトリはありません）
 
 ## 謝辞
 
