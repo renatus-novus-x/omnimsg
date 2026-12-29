@@ -142,6 +142,18 @@ New-NetFirewallRule -DisplayName "omnimsg UDP" -Direction Inbound -Protocol UDP 
 New-NetFirewallRule -DisplayName "omnimsg TCP" -Direction Inbound -Protocol TCP -LocalPort 24251 -Action Allow -Profile Private
 ```
 
+These rules apply to the Private profile only. If the connection
+is treated as a public network they have no effect, so check
+`NetworkCategory` with `Get-NetConnectionProfile` and, on a home
+LAN, switch it to Private (adjust the interface name):
+
+```powershell
+Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private
+```
+
+Peers then appear in Members within one presence interval
+(45 seconds); restarting omnimsg-gui is not needed.
+
 Under WSL Ubuntu the GUI may additionally need the Xft library
 and a Japanese font (`sudo apt install libxft2 fonts-noto-cjk`);
 the console version runs as is.

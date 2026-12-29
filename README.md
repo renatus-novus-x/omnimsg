@@ -109,6 +109,14 @@ New-NetFirewallRule -DisplayName "omnimsg UDP" -Direction Inbound -Protocol UDP 
 New-NetFirewallRule -DisplayName "omnimsg TCP" -Direction Inbound -Protocol TCP -LocalPort 24251 -Action Allow -Profile Private
 ```
 
+このルールはプライベートプロファイル向けです。接続が「パブリック ネットワーク」扱いだと効かないため、`Get-NetConnectionProfile` で `NetworkCategory` を確認し、`Public` なら自宅 LAN ではプライベートへ切り替えてください（インターフェイス名は環境に合わせます）。
+
+```powershell
+Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private
+```
+
+切り替え後、在席通知の間隔（45秒）以内に相手が Members に現れます。omnimsg-gui の再起動は不要です。
+
 WSL の Ubuntu では GUI 版に Xft ライブラリと日本語フォントが別途必要な場合があります（`sudo apt install libxft2 fonts-noto-cjk`）。コンソール版はそのまま動きます。
 
 macOS 版の GUI は `omnimsg.app` です。ダブルクリックで起動できます。公証（notarization）を行っていないため、初回は右クリック→「開く」が必要です。初回起動時にローカルネットワークへのアクセス許可を求められます。Finder から起動した場合、受信したファイルは `~/Downloads` に保存されます。
