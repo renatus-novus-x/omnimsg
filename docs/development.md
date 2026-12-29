@@ -3224,3 +3224,96 @@ MFA, not submitted):
   executable programs, so rejection is a real possibility.
   MFA status and single-maintainer role acceptance are also
   unconfirmed.
+
+## 2026-12-29 - Non-blocking file transfer, progress, cancel
+
+A roughly 1 GB WSL-to-Windows download left the receiving GUI
+showing "not responding" for the whole transfer: the transfer
+loops ran to completion inside the single-threaded event loop.
+The user asked for transfers that keep the UI responsive.
+
+Design comparison (per AGENTS.md): IP Messenger downloads on a
+worker thread spawned from its receive dialog, so its UI stays
+live. omnimsg is single-threaded by design (and the X68000
+target has no threads), so instead the desktop transfer paths
+became poll-driven state machines: one download slot and one
+upload slot in the core, advanced by a bounded step (at most
+4 MiB per direction) from omni_core_poll() after the UDP drain,
+on non-blocking sockets with 64 KiB chunks. Chat and presence
+therefore keep flowing between steps. The wire protocol
+(OM2O/OM2R/OM2G/OM2D), one-shot offer semantics, received-file
+naming/.prt behaviour, deferred-get timing and demo mode are
+unchanged. omni_core_get() now starts a download and returns;
+completion is reported through on_download_complete, progress
+through on_download_progress/on_upload_progress (throttled in
+the core to about every 64 KiB plus a final report).
+omni_core_cancel_download() cancels; the FLTK Get button becomes
+Cancel during a download and the console gained /cancel.
+Deferred gets stay queued while a download is busy; an upload
+accept waits in the listen backlog while an upload is busy;
+reverse serves run one at a time, with the drain-to-EOF wait as
+a non-blocking state. A transfer with no progress for 30 s
+(including a stalled connect) aborts with a message and removes
+the partial file; the offer stays available on the serving
+side. The FLTK timer pumps every 5 ms while a transfer is
+active (50 ms otherwise); the console loop already ran at
+10 ms. Progress shows as a percentage in the FLTK status line,
+the console (percent-change lines) and the SX status line.
+
+X68000 exception: transfers there remain blocking inside the
+starting call. INETD reports every error as EIO, so would-block
+cannot be distinguished from a real error, its recv() discards
+bytes beyond the requested length, and non-blocking connect is
+broken on xip.x; a state machine on that stack would be unsafe.
+Progress callbacks still fire during the blocking transfer, but
+the SX frontend only marks the window dirty, so the percentage
+becomes visible at the next repaint rather than live. The
+cancel flag is checked in the blocking loops. Streaming is
+unchanged: 1 KiB serve/recv buffers plus a 2 KiB staging
+buffer, so a file larger than memory downloads in constant
+memory; the 64 KiB desktop buffers are not compiled for
+X68000 (core BSS grew by 12 bytes there).
+
+Also in this change:
+
+- Free-space check before a download starts (before connecting,
+  so a one-shot reverse-fetch offer is not consumed by a
+  download that cannot fit): GetDiskFreeSpaceEx on Windows,
+  statvfs on macOS/Linux/NetBSD, Human68k _DSKFRE (drive 0 =
+  current drive; the same DOS call serves SX-Window). When the
+  free space cannot be determined, the transfer proceeds as
+  before.
+- The FLTK offer bar ellipsizes long file names before the Get
+  button instead of overlapping it (measured with fl_width,
+  UTF-8-safe truncation); the status label is fitted the same
+  way. SX already clipped its offer line; it now shows "..."
+  at the clip point.
+- Linux GUI startup warnings on WSL Ubuntu 26.04: "Fontconfig
+  warning: using without calling FcInit()" came from FLTK's Xft
+  loading touching fontconfig before initialization; the GUI
+  now calls FcInit() itself when CMake finds fontconfig. The
+  "undefined symbol: gdk_x11_drawable_get_xid" warning came
+  from FLTK 1.3.11's GTK native file chooser probing for a GDK2
+  symbol absent from GTK3 (fixed upstream after 1.3.11, the
+  last 1.3.x); Linux now uses FLTK's own file chooser directly,
+  Windows/macOS keep the native one. Both warnings were
+  harmless; neither fix is yet confirmed on the user's WSL.
+
+Verification: new tests/test_transfer_nb.c (stepped download
+against a slow loopback server with interleaving proof,
+monotonic progress, completion callback, cancel removing the
+.prt, stall abort, stepped upload byte-verified, oversized
+download refused); all 12 host tests pass; CI green on
+windows/macos/ubuntu. Human68k and SX builds compile.
+Real-machine check on test port 24370 (user's instances
+untouched): Windows harness serving, Mac console receiving a
+314,572,800-byte file; a chat line sent mid-transfer displayed
+on the receiver at about 35% while progress continued, and a
+second run completed with matching SHA-256
+(08dba3807eaacf0555461ab942e02ce8c38c0aa7e776f3eaca6933d8f00600e0).
+The first run stalled at about 60% for an undetermined reason
+(the wired link between those two machines is known to drop)
+and the new 30 s stall abort fired correctly, removing the
+partial file. Unverified: X68000 real transfer, SX progress
+visibility, the WSL warning fixes on the user's machine,
+NetBSD GUI build with the new code.
