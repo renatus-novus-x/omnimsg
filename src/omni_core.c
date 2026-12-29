@@ -1092,46 +1092,180 @@ static int parse_offer_msg(const char *pkt,
   return 0;
 }
 
-/* ---------------- TCP file serving / downloading ---------------- */
+/* ---------------- TCP file serving / downloading ----------------
+
+   Design (2026-12-29): IP Messenger runs each file download on
+   a worker thread started from its receive dialog, so its UI
+   never waits for a transfer. omnimsg is single-threaded by
+   design (AGENTS.md: one event loop, X68000 included), so the
+   same responsiveness is achieved with a transfer state
+   machine instead: on desktop platforms one download and one
+   upload may be in progress, each advanced by a bounded step
+   from omni_core_poll() over non-blocking sockets. Chat and
+   presence therefore keep flowing during a large transfer
+   (the 1 GB WSL-to-Windows download that froze the receiver
+   GUI in "(not responding)" state is the motivating case).
+
+   X68000 exception: transfers there still run to completion
+   inside the call that starts them. The Keisoku Giken INETD
+   stack reports every error as EIO, so a non-blocking state
+   machine cannot distinguish "no data yet" from a dead
+   connection, and its recv() discards bytes beyond the
+   requested length (see the staging reader below). Keeping
+   the proven blocking path there is the safe choice; the
+   wire protocol and file naming are identical either way.
+
+   A transfer that makes no progress for XFER_STALL_MS is
+   aborted (partial download removed, offer kept on the
+   serving side). */
+
+#define XFER_STALL_MS 30000
+#define REVSERVE_EOF_WAIT_MS 5000
+#define XFER_PROGRESS_STEP 65536
+
+/* Progress callbacks are throttled to roughly every 64 KiB
+   (plus the final report), whatever the chunking underneath. */
+static void report_progress(int upload, uint64_t done, uint64_t total,
+                            uint64_t *last_reported) {
+  if (done != total && done - *last_reported < XFER_PROGRESS_STEP) {
+    return;
+  }
+  *last_reported = done;
+  if (upload) {
+    if (g_cb.on_upload_progress) {
+      g_cb.on_upload_progress(g_cb.ud, done, total);
+    }
+  } else if (g_cb.on_download_progress) {
+    g_cb.on_download_progress(g_cb.ud, done, total);
+  }
+}
+
+/* Build the OM2D response header + name for a local offer into
+   out (18 + up to 512 bytes); returns the total length. The
+   name travels in Shift_JIS; o->name is in local encoding. */
+static int build_om2d_header(const offer_t *o, uint8_t *out) {
+  char name_wire[MAX_TEXT];
+  text_local_to_wire(o->name, name_wire, (int)sizeof(name_wire));
+  uint16_t name_len = (uint16_t)strlen(name_wire);
+  memcpy(out + 0, "OM2D", 4);
+  write_be32(out + 4, o->id);
+  write_be64(out + 8, o->size);
+  write_be16(out + 16, name_len);
+  memcpy(out + 18, name_wire, name_len);
+  return 18 + (int)name_len;
+}
+
+/* Choose the local names for a received file. Never overwrite
+   an existing file. The transfer goes to a temporary file
+   first and is renamed only when it completes, so a failed
+   transfer never leaves a complete-looking file behind.
+   Desktop scheme: the first choice is recv_<name>, then
+   recv_<base>_1<ext>, recv_<base>_2<ext>, ... The counter
+   goes before the extension and the temporary name is
+   recv_<base>.prt: appending the counter or the temporary
+   suffix after the extension (recv_<name>.1 /
+   recv_<name>.part) produces names with a second dot and an
+   over-long extension, which Human68k rejects - verified on
+   XEiJ + hfsnet 2026-11-27, where creating
+   "recv_winfile.bin.part" failed outright.
+   X68000 scheme (recv_name.h): the candidates are generated
+   in strict 8.3 form, R<stem><NN><ext> with the counter
+   inside the 8 base characters. The long scheme collapses
+   on a volume that truncates names to 8.3: all of its
+   candidates share the same first 8 characters, so one
+   existing file blocks every candidate (seen live on the
+   ix68k + hfsnet rig, 2026-11-30).
+   Returns 0 on success; on failure a notice has been sent. */
+static int choose_recv_names(const char *name_local,
+                             char *outname, int outname_size,
+                             char *partname, int partname_size) {
+  char safe[520];
+  make_safe_filename(name_local, safe, (int)sizeof(safe));
+
+  char base[520];
+  char ext[64];
+  {
+    const char *dot = recv_name_last_dot(safe);
+    if (dot && dot != safe && (size_t)(dot - safe) < sizeof(base) &&
+        strlen(dot) < sizeof(ext)) {
+      memcpy(base, safe, (size_t)(dot - safe));
+      base[dot - safe] = '\0';
+      strcpy(ext, dot);
+    } else {
+      snprintf(base, sizeof(base), "%s", safe);
+      ext[0] = '\0';
+    }
+  }
+
+  {
+    int n_try;
+    int found = 0;
+    for (n_try = 0; n_try < 100 && !found; n_try++) {
+      FILE *probe;
+#if defined(__human68k__)
+      recv_name_83(base, ext, n_try, outname, outname_size);
+#else
+      if (n_try == 0) {
+        snprintf(outname, (size_t)outname_size, "recv_%s%s", base, ext);
+      } else {
+        snprintf(outname, (size_t)outname_size, "recv_%s_%d%s",
+                 base, n_try, ext);
+      }
+#endif
+      probe = fopen(outname, "rb");
+      if (!probe) {
+        found = 1;
+      } else {
+        fclose(probe);
+      }
+    }
+    if (!found) {
+      noticef("[error] too many existing files for %s", safe);
+      return -1;
+    }
+  }
+
+#if defined(__human68k__)
+  recv_part_name_83(base, partname, partname_size);
+#else
+  snprintf(partname, (size_t)partname_size, "recv_%s.prt", base);
+#endif
+  return 0;
+}
+
+#if defined(__human68k__)
+/* ---- X68000: blocking transfers (see the design note) ---- */
+
+/* Set while a blocking transfer runs, so a progress callback
+   can ask for cancellation via omni_core_cancel_download(). */
+static int g_blocking_xfer_active = 0;
+static int g_blocking_xfer_cancel = 0;
 
 /* Send the OM2D response stream for a local offer over an
    already-connected socket: header + name + file bytes. Used
-   by the pull path (serve_file_once, after the OM2G request)
-   and by the reverse path (process_revserve_reqs, where the
-   server initiated the connection and no request exists). */
+   by the reverse path (process_revserve_reqs), where the
+   server initiated the connection and no request exists. */
 static int serve_send_stream(sock_t client, offer_t *o) {
   FILE *fp = fopen(o->path, "rb");
   if (!fp) {
     return -1;
   }
 
-  /* The name travels in Shift_JIS; o->name is in local encoding. */
-  char name_wire[MAX_TEXT];
-  text_local_to_wire(o->name, name_wire, (int)sizeof(name_wire));
-  uint16_t name_len = (uint16_t)strlen(name_wire);
-
-  /* Response header, encoded byte by byte (alignment-safe). */
-  uint8_t hdr[18];
-  memcpy(hdr + 0, "OM2D", 4);
-  write_be32(hdr + 4, o->id);
-  write_be64(hdr + 8, o->size);
-  write_be16(hdr + 16, name_len);
-
-  if (sock_send_all(client, hdr, (int)sizeof(hdr)) < 0) {
-    fclose(fp);
-    return -1;
-  }
-  if (sock_send_all(client, name_wire, (int)name_len) < 0) {
+  uint8_t hdr[18 + MAX_TEXT];
+  int hdr_len = build_om2d_header(o, hdr);
+  if (sock_send_all(client, hdr, hdr_len) < 0) {
     fclose(fp);
     return -1;
   }
 
   uint8_t buf[1024];
   uint64_t remain = o->size;
+  uint64_t done = 0;
+  uint64_t last_reported = 0;
   while (remain > 0) {
     size_t chunk = (remain > sizeof(buf)) ? sizeof(buf) : (size_t)remain;
     size_t n = fread(buf, 1, chunk, fp);
-    if (n == 0) {
+    if (n == 0 || g_blocking_xfer_cancel) {
       fclose(fp);
       return -1;
     }
@@ -1140,6 +1274,8 @@ static int serve_send_stream(sock_t client, offer_t *o) {
       return -1;
     }
     remain -= (uint64_t)n;
+    done += (uint64_t)n;
+    report_progress(1, done, o->size, &last_reported);
   }
 
   if (fclose(fp) != 0) {
@@ -1148,27 +1284,6 @@ static int serve_send_stream(sock_t client, offer_t *o) {
   return 0;
 }
 
-#if !defined(__human68k__)
-static int serve_file_once(sock_t client) {
-  /* Request: "OM2G" + u32(id_be) */
-  uint8_t req[8];
-  if (sock_recv_all(client, req, (int)sizeof(req)) < 0) {
-    return -1;
-  }
-  if (memcmp(req, "OM2G", 4) != 0) {
-    return -1;
-  }
-  uint32_t id = read_be32(req + 4);
-
-  offer_t *o = offer_find_local(id);
-  if (!o) {
-    return -1;
-  }
-  return serve_send_stream(client, o);
-}
-#endif /* !__human68k__ */
-
-#if defined(__human68k__)
 /* Staging reader for the download below. On the Keisoku Giken stack
    a recv() call returns at most the input batch that is currently
    buffered and discards any bytes beyond the requested length, so
@@ -1217,9 +1332,110 @@ static int get_stage_read(get_stage_t *st, void *out, int len) {
   }
   return 0;
 }
-#endif /* __human68k__ */
 
-static int receive_stream(sock_t s, const offer_t *o);
+/* Receive one OM2D stream (header + name + data) from an
+   already-connected socket and store it (temporary .prt name,
+   rename on success, never overwrite). The caller owns the
+   socket and closes it. */
+static int receive_stream(sock_t s, const offer_t *o) {
+  get_stage_t stage;
+  stage.s = s;
+  stage.pos = 0;
+  stage.len = 0;
+
+  uint8_t resp[18];
+  if (get_stage_read(&stage, resp, (int)sizeof(resp)) < 0) {
+    noticef("[error] response header recv failed");
+    return -1;
+  }
+  if (memcmp(resp, "OM2D", 4) != 0) {
+    noticef("[error] bad response");
+    return -1;
+  }
+
+  uint32_t rid = read_be32(resp + 4);
+  uint64_t fsize = read_be64(resp + 8);
+  uint16_t nlen = read_be16(resp + 16);
+
+  if (rid != o->id || nlen == 0 || nlen > 512) {
+    noticef("[error] mismatched response");
+    return -1;
+  }
+  if (fsize != o->size) {
+    noticef("[error] size mismatch: offer=%llu response=%llu",
+            (unsigned long long)o->size, (unsigned long long)fsize);
+    return -1;
+  }
+
+  char name_wire[513];
+  memset(name_wire, 0, sizeof(name_wire));
+  if (get_stage_read(&stage, name_wire, (int)nlen) < 0) {
+    noticef("[error] name recv failed");
+    return -1;
+  }
+  name_wire[nlen] = '\0';
+
+  char name[MAX_TEXT * 2];
+  text_wire_to_local(name_wire, name, (int)sizeof(name));
+
+  char outname[600];
+  char partname[640];
+  if (choose_recv_names(name, outname, (int)sizeof(outname),
+                        partname, (int)sizeof(partname)) != 0) {
+    return -1;
+  }
+
+  FILE *fp = fopen(partname, "wb");
+  if (!fp) {
+    noticef("[error] cannot open output file: %s", partname);
+    return -1;
+  }
+
+  noticef("[info] receiving %s (%llu bytes) -> %s",
+          name, (unsigned long long)fsize, outname);
+
+  uint8_t buf[1024];
+  uint64_t remain = fsize;
+  uint64_t done = 0;
+  uint64_t last_reported = 0;
+  int io_failed = 0;
+  while (remain > 0) {
+    int want = (remain > sizeof(buf)) ? (int)sizeof(buf) : (int)remain;
+    int n = get_stage_recv(&stage, buf, want);
+    if (n <= 0 || g_blocking_xfer_cancel) {
+      io_failed = 1;
+      break;
+    }
+    if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+      io_failed = 1;
+      break;
+    }
+    remain -= (uint64_t)n;
+    done += (uint64_t)n;
+    report_progress(0, done, fsize, &last_reported);
+  }
+  if (fclose(fp) != 0) {
+    io_failed = 1;
+  }
+
+  if (io_failed) {
+    remove(partname);
+    if (g_blocking_xfer_cancel) {
+      noticef("[info] download cancelled; partial file removed");
+    } else {
+      noticef("[error] transfer failed; partial file removed");
+    }
+    return -1;
+  }
+
+  if (rename(partname, outname) != 0) {
+    remove(partname);
+    noticef("[error] cannot rename %s to %s", partname, outname);
+    return -1;
+  }
+  noticef("[info] download complete: %s", outname);
+  return 0;
+}
 
 static int download_file_pull(const offer_t *o) {
   if (!o) return -1;
@@ -1242,7 +1458,6 @@ static int download_file_pull(const offer_t *o) {
     return -1;
   }
 
-
   uint8_t req[8];
   memcpy(req, "OM2G", 4);
   write_be32(req + 4, o->id);
@@ -1260,193 +1475,49 @@ static int download_file_pull(const offer_t *o) {
   }
 }
 
-/* Receive one OM2D stream (header + name + data) from an
-   already-connected socket and store it as download_file
-   always has (temporary .prt name, rename on success, never
-   overwrite). The caller owns the socket and closes it. Used
-   by the pull path (we connected and sent OM2G) and by the
-   reverse path (the server connected to us and pushed). */
-static int receive_stream(sock_t s, const offer_t *o) {
-#if defined(__human68k__)
-  get_stage_t stage;
-  stage.s = s;
-  stage.pos = 0;
-  stage.len = 0;
-#endif
-
-  uint8_t resp[18];
-#if defined(__human68k__)
-  if (get_stage_read(&stage, resp, (int)sizeof(resp)) < 0) {
-#else
-  if (sock_recv_all(s, resp, (int)sizeof(resp)) < 0) {
-#endif
-    noticef("[error] response header recv failed");
+static int download_file(const offer_t *o) {
+  int rc;
+  if (!o) return -1;
+  if (o->tcp_port == 0) {
+    /* Receiving a push means accepting a connection, which is
+       exactly what this build must never do (see the note at
+       omni_core_send_offer). Port-0 offers are only ever made
+       by X68000 nodes, so this case is X68000-to-X68000, which
+       cannot be served either way on the TI-driver stacks:
+       fetch the file from a desktop node instead. */
+    noticef("[error] offer id=%u is a reverse-fetch offer; an X68000 cannot receive it",
+            (unsigned)o->id);
     return -1;
   }
-  if (memcmp(resp, "OM2D", 4) != 0) {
-    noticef("[error] bad response");
-    return -1;
-  }
-
-  uint32_t rid = read_be32(resp + 4);
-  uint64_t fsize = read_be64(resp + 8);
-  uint16_t nlen = read_be16(resp + 16);
-
-  if (rid != o->id || nlen == 0 || nlen > 512) {
-    noticef("[error] mismatched response");
-    return -1;
-  }
-
-  /* The TCP response must agree with the UDP offer. */
-  if (fsize != o->size) {
-    noticef("[error] size mismatch: offer=%llu response=%llu",
-            (unsigned long long)o->size, (unsigned long long)fsize);
-    return -1;
-  }
-
-  char name_wire[513];
-  memset(name_wire, 0, sizeof(name_wire));
-#if defined(__human68k__)
-  if (get_stage_read(&stage, name_wire, (int)nlen) < 0) {
-#else
-  if (sock_recv_all(s, name_wire, (int)nlen) < 0) {
-#endif
-    noticef("[error] name recv failed");
-    return -1;
-  }
-  name_wire[nlen] = '\0';
-
-  /* The name arrives in Shift_JIS; from here on it is a local
-     file name and is handled in the local encoding. */
-  char name[MAX_TEXT * 2];
-  text_wire_to_local(name_wire, name, (int)sizeof(name));
-
-  char safe[520];
-  make_safe_filename(name, safe, (int)sizeof(safe));
-
-  /* Build the local names. Never overwrite an existing file.
-     The transfer goes to a temporary file first and is renamed
-     only when it completes, so a failed transfer never leaves
-     a complete-looking file behind.
-     Desktop scheme: the first choice is recv_<name>, then
-     recv_<base>_1<ext>, recv_<base>_2<ext>, ... The counter
-     goes before the extension and the temporary name is
-     recv_<base>.prt: appending the counter or the temporary
-     suffix after the extension (recv_<name>.1 /
-     recv_<name>.part) produces names with a second dot and an
-     over-long extension, which Human68k rejects - verified on
-     XEiJ + hfsnet 2026-11-27, where creating
-     "recv_winfile.bin.part" failed outright.
-     X68000 scheme (recv_name.h): the candidates are generated
-     in strict 8.3 form, R<stem><NN><ext> with the counter
-     inside the 8 base characters. The long scheme collapses
-     on a volume that truncates names to 8.3: all of its
-     candidates share the same first 8 characters, so one
-     existing file blocks every candidate (seen live on the
-     ix68k + hfsnet rig, 2026-11-30). */
-  char base[520];
-  char ext[64];
-  {
-    const char *dot = recv_name_last_dot(safe);
-    if (dot && dot != safe && (size_t)(dot - safe) < sizeof(base) &&
-        strlen(dot) < sizeof(ext)) {
-      memcpy(base, safe, (size_t)(dot - safe));
-      base[dot - safe] = '\0';
-      strcpy(ext, dot);
-    } else {
-      snprintf(base, sizeof(base), "%s", safe);
-      ext[0] = '\0';
-    }
-  }
-
-  char outname[600];
-  {
-    int n_try;
-    int found = 0;
-    for (n_try = 0; n_try < 100 && !found; n_try++) {
-      FILE *probe;
-#if defined(__human68k__)
-      recv_name_83(base, ext, n_try, outname, sizeof(outname));
-#else
-      if (n_try == 0) {
-        snprintf(outname, sizeof(outname), "recv_%s%s", base, ext);
-      } else {
-        snprintf(outname, sizeof(outname), "recv_%s_%d%s", base, n_try, ext);
-      }
-#endif
-      probe = fopen(outname, "rb");
-      if (!probe) {
-        found = 1;
-      } else {
-        fclose(probe);
-      }
-    }
-    if (!found) {
-      noticef("[error] too many existing files for %s", safe);
-      return -1;
-    }
-  }
-
-  char partname[640];
-#if defined(__human68k__)
-  recv_part_name_83(base, partname, sizeof(partname));
-#else
-  snprintf(partname, sizeof(partname), "recv_%s.prt", base);
-#endif
-
-  FILE *fp = fopen(partname, "wb");
-  if (!fp) {
-    noticef("[error] cannot open output file: %s", partname);
-    return -1;
-  }
-
-  noticef("[info] receiving %s (%llu bytes) -> %s",
-          name, (unsigned long long)fsize, outname);
-
-  uint8_t buf[1024];
-  uint64_t remain = fsize;
-  uint64_t done = 0;
-  int io_failed = 0;
-  while (remain > 0) {
-    int want = (remain > sizeof(buf)) ? (int)sizeof(buf) : (int)remain;
-#if defined(__human68k__)
-    int n = get_stage_recv(&stage, buf, want);
-#else
-    int n = (int)recv(s, (char *)buf, (size_t)want, 0);
-#endif
-    if (n <= 0) {
-      io_failed = 1;
-      break;
-    }
-    if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
-      io_failed = 1;
-      break;
-    }
-    remain -= (uint64_t)n;
-    done += (uint64_t)n;
-
-    if (((done & 0xFFFF) == 0 || remain == 0) && g_cb.on_download_progress) {
-      g_cb.on_download_progress(g_cb.ud, done, fsize);
-    }
-  }
-  if (fclose(fp) != 0) {
-    io_failed = 1;
-  }
-
-  if (io_failed) {
-    remove(partname);
-    noticef("[error] transfer failed; partial file removed");
-    return -1;
-  }
-
-  if (rename(partname, outname) != 0) {
-    remove(partname);
-    noticef("[error] cannot rename %s to %s", partname, outname);
-    return -1;
-  }
-  noticef("[info] download complete: %s", outname);
-  return 0;
+  g_blocking_xfer_active = 1;
+  g_blocking_xfer_cancel = 0;
+  rc = download_file_pull(o);
+  g_blocking_xfer_active = 0;
+  return rc;
 }
+
+static void tcp_server_stop(void) {
+  if (g_tcp_listen != INVALID_SOCKET) {
+    sock_close(g_tcp_listen);
+    g_tcp_listen = INVALID_SOCKET;
+  }
+}
+
+static void tcp_server_poll_and_serve(void) {
+  /* The X68000 build never listens: its offers are reverse-
+     fetch (port 0) and serving happens in process_revserve_reqs.
+     Nothing to do here. */
+}
+
+#else /* !__human68k__ */
+/* ---- desktop: non-blocking transfer state machine ---- */
+
+/* Per-poll step budgets: enough bytes that a fast LAN is not
+   throttled by the frontend's poll rate (the FLTK GUI pumps
+   every 50 ms, faster while a transfer is active), bounded
+   so one step stays a few milliseconds of copying. */
+#define XFER_STEP_BUDGET (4u * 1024u * 1024u)
+#define XFER_CHUNK 65536
 
 /* Fetch a reverse-fetch offer (tcp_port 0): the server cannot
    accept connections, so WE accept one. Open a temporary
@@ -1458,128 +1529,693 @@ static int receive_stream(sock_t s, const offer_t *o) {
 #define REVERSE_FETCH_TIMEOUT_MS 30000
 #define REVERSE_FETCH_RESEND_MS 5000
 
-#if defined(__human68k__)
-static int download_file_reverse(const offer_t *o) {
-  /* Receiving a push means accepting a connection, which is
-     exactly what this build must never do (see the note at
-     omni_core_send_offer). Port-0 offers are only ever made
-     by X68000 nodes, so this case is X68000-to-X68000, which
-     cannot be served either way on the TI-driver stacks:
-     fetch the file from a desktop node instead. */
-  noticef("[error] offer id=%u is a reverse-fetch offer; an X68000 cannot receive it",
-          (unsigned)o->id);
-  return -1;
+typedef enum {
+  DL_IDLE = 0,
+  DL_CONNECTING,
+  DL_SEND_REQ,
+  DL_REV_WAIT,
+  DL_RECV_HDR,
+  DL_RECV_NAME,
+  DL_RECV_DATA
+} dl_state_t;
+
+typedef struct {
+  dl_state_t state;
+  offer_t offer; /* copy: the table entry may change under us */
+  sock_t sock;
+  sock_t listen_sock; /* reverse fetch only */
+  uint8_t req[8];
+  int req_sent;
+  uint8_t hdr[18];
+  int hdr_have;
+  char name_wire[513];
+  int name_have;
+  uint16_t name_len;
+  uint64_t fsize;
+  uint64_t done;
+  uint64_t last_reported;
+  FILE *fp;
+  char outname[600];
+  char partname[640];
+  uint32_t last_progress_ms;
+  uint32_t rev_deadline_ms;
+  uint32_t rev_last_send_ms;
+  char rev_ip[16];
+  uint16_t rev_port;
+} download_t;
+
+static download_t g_dl;
+static int g_dl_last_result = -1;
+
+typedef enum {
+  UL_IDLE = 0,
+  UL_CONNECTING, /* reverse serve: connecting out */
+  UL_RECV_REQ,   /* pull serve: reading OM2G */
+  UL_SEND_HDR,
+  UL_SEND_DATA,
+  UL_DRAIN       /* reverse serve: wait for fetcher EOF */
+} ul_state_t;
+
+typedef struct {
+  ul_state_t state;
+  int is_reverse;
+  offer_t offer; /* copy */
+  sock_t sock;
+  uint8_t req[8];
+  int req_have;
+  uint8_t hdr[18 + MAX_TEXT];
+  int hdr_len;
+  int hdr_sent;
+  FILE *fp;
+  uint8_t buf[XFER_CHUNK];
+  int buf_len;
+  int buf_sent;
+  uint64_t done;
+  uint64_t last_reported;
+  uint32_t last_progress_ms;
+  uint32_t drain_deadline_ms;
+} upload_t;
+
+static upload_t g_ul;
+static int g_ul_last_result = -1;
+
+static int download_active(void) { return g_dl.state != DL_IDLE; }
+static int upload_active(void) { return g_ul.state != UL_IDLE; }
+
+/* Writable check for a non-blocking connect, without waiting. */
+static int sock_writable_now(sock_t s) {
+  fd_set wf;
+  struct timeval tv;
+  FD_ZERO(&wf);
+  FD_SET(s, &wf);
+  tv.tv_sec = 0;
+  tv.tv_usec = 0;
+  return select((int)s + 1, NULL, &wf, NULL, &tv) > 0 &&
+         FD_ISSET(s, &wf);
 }
-#else
-static int download_file_reverse(const offer_t *o) {
-  sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
-  if (ls == INVALID_SOCKET) {
+
+static int sock_connect_error(sock_t s) {
+  int err = 0;
+  socklen_t len = (socklen_t)sizeof(err);
+  if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &len) != 0) {
     return -1;
   }
+  return err;
+}
 
+/* ---- download state machine ---- */
+
+/* End the download: clean up, then fire the completion
+   callback with the state already idle, so the callback may
+   immediately start another download. */
+static void dl_finish(int result) {
+  uint32_t id = g_dl.offer.id;
+  if (g_dl.fp) {
+    fclose(g_dl.fp);
+    g_dl.fp = NULL;
+  }
+  if (result != 0 && g_dl.partname[0]) {
+    remove(g_dl.partname);
+  }
+  if (g_dl.sock != INVALID_SOCKET) {
+    sock_close(g_dl.sock);
+    g_dl.sock = INVALID_SOCKET;
+  }
+  if (g_dl.listen_sock != INVALID_SOCKET) {
+    sock_close(g_dl.listen_sock);
+    g_dl.listen_sock = INVALID_SOCKET;
+  }
+  g_dl.state = DL_IDLE;
+  g_dl.partname[0] = '\0';
+  g_dl_last_result = result;
+  if (g_cb.on_download_complete) {
+    g_cb.on_download_complete(g_cb.ud, id, result);
+  }
+}
+
+static void dl_fail(const char *msg) {
+  noticef("[error] %s", msg);
+  dl_finish(-1);
+}
+
+/* Header and name are in: validate and open the output file. */
+static int dl_open_output(void) {
+  char name[MAX_TEXT * 2];
+  g_dl.name_wire[g_dl.name_len] = '\0';
+  text_wire_to_local(g_dl.name_wire, name, (int)sizeof(name));
+  if (choose_recv_names(name, g_dl.outname, (int)sizeof(g_dl.outname),
+                        g_dl.partname, (int)sizeof(g_dl.partname)) != 0) {
+    return -1;
+  }
+  g_dl.fp = fopen(g_dl.partname, "wb");
+  if (!g_dl.fp) {
+    noticef("[error] cannot open output file: %s", g_dl.partname);
+    g_dl.partname[0] = '\0';
+    return -1;
+  }
+  noticef("[info] receiving %s (%llu bytes) -> %s",
+          name, (unsigned long long)g_dl.fsize, g_dl.outname);
+  return 0;
+}
+
+static void dl_step(void) {
+  uint32_t now = now_ms();
+  uint32_t budget = XFER_STEP_BUDGET;
+
+  if (!download_active()) {
+    return;
+  }
+  if ((uint32_t)(now - g_dl.last_progress_ms) > XFER_STALL_MS &&
+      g_dl.state != DL_REV_WAIT) {
+    /* REV_WAIT has its own (equal-length) deadline below. */
+    dl_fail("transfer stalled; partial file removed");
+    return;
+  }
+
+  switch (g_dl.state) {
+  case DL_CONNECTING:
+    if (!sock_writable_now(g_dl.sock)) {
+      return;
+    }
+    if (sock_connect_error(g_dl.sock) != 0) {
+      dl_fail("connect failed");
+      return;
+    }
+    g_dl.state = DL_SEND_REQ;
+    g_dl.last_progress_ms = now;
+    /* fall through */
+  case DL_SEND_REQ:
+    while (g_dl.req_sent < (int)sizeof(g_dl.req)) {
+      int n = (int)send(g_dl.sock, (const char *)g_dl.req + g_dl.req_sent,
+                        (size_t)(sizeof(g_dl.req) - (size_t)g_dl.req_sent), 0);
+      if (n < 0 && sock_would_block()) {
+        return;
+      }
+      if (n <= 0) {
+        dl_fail("request send failed");
+        return;
+      }
+      g_dl.req_sent += n;
+      g_dl.last_progress_ms = now_ms();
+    }
+    g_dl.state = DL_RECV_HDR;
+    return;
+
+  case DL_REV_WAIT: {
+    struct sockaddr_in cli;
+    socklen_t cl = (socklen_t)sizeof(cli);
+    sock_t c;
+    if (g_dl.rev_last_send_ms == 0 ||
+        (uint32_t)(now - g_dl.rev_last_send_ms) >= REVERSE_FETCH_RESEND_MS) {
+      char msg[MAX_PKT];
+      snprintf(msg, sizeof(msg), "OM2R|%u|%s|%u",
+               (unsigned)g_dl.offer.id, g_dl.rev_ip,
+               (unsigned)g_dl.rev_port);
+      (void)sendto_all_dests(g_udp, msg);
+      g_dl.rev_last_send_ms = now;
+    }
+    c = accept(g_dl.listen_sock, (struct sockaddr *)&cli, &cl);
+    if (c != INVALID_SOCKET) {
+      noticef("[info] reverse connection from %s", inet_ntoa(cli.sin_addr));
+      (void)sock_set_nonblock(c);
+      g_dl.sock = c;
+      sock_close(g_dl.listen_sock);
+      g_dl.listen_sock = INVALID_SOCKET;
+      g_dl.state = DL_RECV_HDR;
+      g_dl.last_progress_ms = now;
+      return;
+    }
+    if (time_due(g_dl.rev_deadline_ms, now)) {
+      dl_fail("reverse fetch timed out");
+    }
+    return;
+  }
+
+  case DL_RECV_HDR:
+    while (g_dl.hdr_have < (int)sizeof(g_dl.hdr)) {
+      int n = (int)recv(g_dl.sock, (char *)g_dl.hdr + g_dl.hdr_have,
+                        sizeof(g_dl.hdr) - (size_t)g_dl.hdr_have, 0);
+      if (n < 0 && sock_would_block()) {
+        return;
+      }
+      if (n <= 0) {
+        dl_fail("response header recv failed");
+        return;
+      }
+      g_dl.hdr_have += n;
+      g_dl.last_progress_ms = now_ms();
+    }
+    if (memcmp(g_dl.hdr, "OM2D", 4) != 0) {
+      dl_fail("bad response");
+      return;
+    }
+    {
+      uint32_t rid = read_be32(g_dl.hdr + 4);
+      g_dl.fsize = read_be64(g_dl.hdr + 8);
+      g_dl.name_len = read_be16(g_dl.hdr + 16);
+      if (rid != g_dl.offer.id || g_dl.name_len == 0 ||
+          g_dl.name_len > 512) {
+        dl_fail("mismatched response");
+        return;
+      }
+      if (g_dl.fsize != g_dl.offer.size) {
+        noticef("[error] size mismatch: offer=%llu response=%llu",
+                (unsigned long long)g_dl.offer.size,
+                (unsigned long long)g_dl.fsize);
+        dl_finish(-1);
+        return;
+      }
+    }
+    g_dl.state = DL_RECV_NAME;
+    return;
+
+  case DL_RECV_NAME:
+    while (g_dl.name_have < (int)g_dl.name_len) {
+      int n = (int)recv(g_dl.sock, g_dl.name_wire + g_dl.name_have,
+                        (size_t)(g_dl.name_len - g_dl.name_have), 0);
+      if (n < 0 && sock_would_block()) {
+        return;
+      }
+      if (n <= 0) {
+        dl_fail("name recv failed");
+        return;
+      }
+      g_dl.name_have += n;
+      g_dl.last_progress_ms = now_ms();
+    }
+    if (dl_open_output() != 0) {
+      dl_finish(-1);
+      return;
+    }
+    g_dl.state = DL_RECV_DATA;
+    if (g_dl.fsize == 0) {
+      /* Empty file: complete at once. */
+      fclose(g_dl.fp);
+      g_dl.fp = NULL;
+      if (rename(g_dl.partname, g_dl.outname) != 0) {
+        noticef("[error] cannot rename %s to %s",
+                g_dl.partname, g_dl.outname);
+        dl_finish(-1);
+        return;
+      }
+      g_dl.partname[0] = '\0';
+      noticef("[info] download complete: %s", g_dl.outname);
+      dl_finish(0);
+    }
+    return;
+
+  case DL_RECV_DATA: {
+    static uint8_t buf[XFER_CHUNK];
+    while (budget > 0 && g_dl.done < g_dl.fsize) {
+      uint64_t remain = g_dl.fsize - g_dl.done;
+      int want = (remain > XFER_CHUNK) ? XFER_CHUNK : (int)remain;
+      int n;
+      if ((uint32_t)want > budget) {
+        want = (int)budget;
+      }
+      n = (int)recv(g_dl.sock, (char *)buf, (size_t)want, 0);
+      if (n < 0 && sock_would_block()) {
+        return;
+      }
+      if (n <= 0) {
+        dl_fail("transfer failed; partial file removed");
+        return;
+      }
+      if (fwrite(buf, 1, (size_t)n, g_dl.fp) != (size_t)n) {
+        dl_fail("transfer failed; partial file removed");
+        return;
+      }
+      g_dl.done += (uint64_t)n;
+      budget -= (uint32_t)n;
+      g_dl.last_progress_ms = now_ms();
+      report_progress(0, g_dl.done, g_dl.fsize, &g_dl.last_reported);
+    }
+    if (g_dl.done >= g_dl.fsize) {
+      int close_failed = fclose(g_dl.fp) != 0;
+      g_dl.fp = NULL;
+      if (close_failed) {
+        dl_fail("transfer failed; partial file removed");
+        return;
+      }
+      if (rename(g_dl.partname, g_dl.outname) != 0) {
+        noticef("[error] cannot rename %s to %s",
+                g_dl.partname, g_dl.outname);
+        dl_finish(-1);
+        return;
+      }
+      g_dl.partname[0] = '\0';
+      noticef("[info] download complete: %s", g_dl.outname);
+      dl_finish(0);
+    }
+    return;
+  }
+
+  default:
+    return;
+  }
+}
+
+/* Start a download. Returns 0 when started, -1 on a setup
+   failure (a notice has been sent; no completion callback
+   fires in that case, the caller reports the failure). */
+static int start_download(const offer_t *o) {
+  memset(&g_dl, 0, sizeof(g_dl));
+  g_dl.offer = *o;
+  g_dl.sock = INVALID_SOCKET;
+  g_dl.listen_sock = INVALID_SOCKET;
+  g_dl.last_progress_ms = now_ms();
+  memcpy(g_dl.req, "OM2G", 4);
+  write_be32(g_dl.req + 4, o->id);
+
+  if (o->tcp_port != 0) {
+    struct sockaddr_in addr;
+    g_dl.sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_dl.sock == INVALID_SOCKET) {
+      return -1;
+    }
+    (void)sock_set_nonblock(g_dl.sock);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(o->tcp_port);
+    addr.sin_addr = o->host;
+    noticef("[info] connecting to %s:%u ...",
+            inet_ntoa(o->host), (unsigned)o->tcp_port);
+    if (connect(g_dl.sock, (struct sockaddr *)&addr,
+                (socklen_t)sizeof(addr)) == 0) {
+      g_dl.state = DL_SEND_REQ;
+    } else if (sock_connect_pending()) {
+      g_dl.state = DL_CONNECTING;
+    } else {
+      noticef("[error] connect failed");
+      sock_close(g_dl.sock);
+      g_dl.sock = INVALID_SOCKET;
+      return -1;
+    }
+    return 0;
+  }
+
+  /* Reverse fetch: listen on an ephemeral port and ask the
+     server to connect out to us (see the OM2R note above).
+     The address travels inside OM2R explicitly - the packet's
+     source address is NOT used, because a relay (hfsnet) can
+     present a different source address than the fetcher's
+     real one. */
   {
     struct sockaddr_in local;
+    struct sockaddr_in bound;
+    socklen_t bl = (socklen_t)sizeof(bound);
+    uint32_t my_ip_be;
+    char host_str[16];
+
+    g_dl.listen_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_dl.listen_sock == INVALID_SOCKET) {
+      return -1;
+    }
     memset(&local, 0, sizeof(local));
     local.sin_family = AF_INET;
     local.sin_addr.s_addr = htonl(INADDR_ANY);
     local.sin_port = htons(0); /* ephemeral */
-    if (bind(ls, (struct sockaddr *)&local, (socklen_t)sizeof(local)) == SOCKET_ERROR ||
-        listen(ls, 1) == SOCKET_ERROR) {
-      sock_close(ls);
+    if (bind(g_dl.listen_sock, (struct sockaddr *)&local,
+             (socklen_t)sizeof(local)) == SOCKET_ERROR ||
+        listen(g_dl.listen_sock, 1) == SOCKET_ERROR ||
+        getsockname(g_dl.listen_sock, (struct sockaddr *)&bound,
+                    &bl) != 0) {
+      sock_close(g_dl.listen_sock);
+      g_dl.listen_sock = INVALID_SOCKET;
       return -1;
     }
-  }
-
-  /* The address the server should connect back to: our own
-     address on the route toward the server. It travels inside
-     OM2R explicitly - the packet's source address is NOT used,
-     because a relay (hfsnet) can present a different source
-     address than the fetcher's real one. */
-  {
-    struct sockaddr_in bound;
-    socklen_t bl = (socklen_t)sizeof(bound);
-    uint32_t my_ip_be;
-    uint16_t my_port;
-    char my_ip_str[16];
-    char host_str[16];
-    uint32_t deadline;
-    uint32_t last_send = 0;
-    int rc = -1;
-
-    if (getsockname(ls, (struct sockaddr *)&bound, &bl) != 0) {
-      sock_close(ls);
-      return -1;
-    }
-    my_port = ntohs(bound.sin_port);
+    g_dl.rev_port = ntohs(bound.sin_port);
     snprintf(host_str, sizeof(host_str), "%s", inet_ntoa(o->host));
     my_ip_be = sock_local_ip_toward(host_str);
     if (my_ip_be == 0) {
       noticef("[error] cannot determine local address for reverse fetch");
-      sock_close(ls);
+      sock_close(g_dl.listen_sock);
+      g_dl.listen_sock = INVALID_SOCKET;
       return -1;
     }
     {
       struct in_addr a;
       a.s_addr = my_ip_be;
-      snprintf(my_ip_str, sizeof(my_ip_str), "%s", inet_ntoa(a));
+      snprintf(g_dl.rev_ip, sizeof(g_dl.rev_ip), "%s", inet_ntoa(a));
     }
-    (void)sock_set_nonblock(ls);
+    (void)sock_set_nonblock(g_dl.listen_sock);
     noticef("[info] reverse fetch: asking %s to connect to %s:%u ...",
-            host_str, my_ip_str, (unsigned)my_port);
+            host_str, g_dl.rev_ip, (unsigned)g_dl.rev_port);
+    g_dl.rev_deadline_ms = now_ms() + REVERSE_FETCH_TIMEOUT_MS;
+    g_dl.state = DL_REV_WAIT;
+    return 0;
+  }
+}
 
-    deadline = now_ms() + REVERSE_FETCH_TIMEOUT_MS;
-    while (!time_due(deadline, now_ms())) {
-      uint32_t now = now_ms();
-      if (last_send == 0 ||
-          (uint32_t)(now - last_send) >= REVERSE_FETCH_RESEND_MS) {
-        char msg[MAX_PKT];
-        snprintf(msg, sizeof(msg), "OM2R|%u|%s|%u",
-                 (unsigned)o->id, my_ip_str, (unsigned)my_port);
-        (void)sendto_all_dests(g_udp, msg);
-        last_send = now;
-      }
+/* Blocking drive of the state machine, for the host tests
+   which have no event loop to pump. */
+#ifdef OMNI_CORE_TEST_HOOKS
+static int download_file(const offer_t *o) {
+  if (!o || download_active()) {
+    return -1;
+  }
+  if (start_download(o) != 0) {
+    return -1;
+  }
+  while (download_active()) {
+    dl_step();
+    if (download_active()) {
 #if defined(_WIN32)
-      Sleep(50);
+      Sleep(1);
 #else
-      {
-        struct pollfd pfd;
-        pfd.fd = (int)ls;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        (void)poll(&pfd, 1, 100);
-      }
+      struct pollfd pfd;
+      pfd.fd = (int)(g_dl.sock != INVALID_SOCKET ? g_dl.sock
+                                                  : g_dl.listen_sock);
+      pfd.events = POLLIN;
+      pfd.revents = 0;
+      (void)poll(&pfd, 1, 10);
 #endif
-      {
-        struct sockaddr_in cli;
-        socklen_t cl = (socklen_t)sizeof(cli);
-        sock_t c = accept(ls, (struct sockaddr *)&cli, &cl);
-        if (c != INVALID_SOCKET) {
-          noticef("[info] reverse connection from %s", inet_ntoa(cli.sin_addr));
-          (void)sock_set_block(c);
-          rc = receive_stream(c, o);
-          sock_close(c);
-          break;
+    }
+  }
+  return g_dl_last_result;
+}
+#endif /* OMNI_CORE_TEST_HOOKS */
+
+/* ---- upload state machine ---- */
+
+static void ul_finish(int result) {
+  if (g_ul.fp) {
+    fclose(g_ul.fp);
+    g_ul.fp = NULL;
+  }
+  if (g_ul.sock != INVALID_SOCKET) {
+    sock_close(g_ul.sock);
+    g_ul.sock = INVALID_SOCKET;
+  }
+  if (g_ul.is_reverse) {
+    if (result == 0) {
+      offer_t *o = offer_find_local(g_ul.offer.id);
+      noticef("[info] reverse serve complete: %s", g_ul.offer.name);
+      if (o) {
+        o->used = 0; /* one successful serve consumes the offer */
+      }
+    } else {
+      noticef("[error] reverse serve failed: %s", g_ul.offer.name);
+    }
+  }
+  g_ul.state = UL_IDLE;
+  g_ul_last_result = result;
+}
+
+/* Open the file and build the response header; enter SEND_HDR. */
+static int ul_begin_send(void) {
+  g_ul.fp = fopen(g_ul.offer.path, "rb");
+  if (!g_ul.fp) {
+    return -1;
+  }
+  g_ul.hdr_len = build_om2d_header(&g_ul.offer, g_ul.hdr);
+  g_ul.hdr_sent = 0;
+  g_ul.buf_len = 0;
+  g_ul.buf_sent = 0;
+  g_ul.done = 0;
+  g_ul.state = UL_SEND_HDR;
+  g_ul.last_progress_ms = now_ms();
+  return 0;
+}
+
+static void ul_step(void) {
+  uint32_t now = now_ms();
+  uint32_t budget = XFER_STEP_BUDGET;
+
+  if (!upload_active()) {
+    return;
+  }
+  if (g_ul.state == UL_DRAIN) {
+    /* Reverse serve: let the fetcher's FIN land on the
+       still-open socket before closing (the INETD reason is
+       documented at revserve_drain_to_eof in the X68000
+       section; on desktop the same ordering is harmless). */
+    uint8_t buf[256];
+    int n = (int)recv(g_ul.sock, (char *)buf, (int)sizeof(buf), 0);
+    if (n == 0 || time_due(g_ul.drain_deadline_ms, now)) {
+      ul_finish(0);
+    }
+    return;
+  }
+  if ((uint32_t)(now - g_ul.last_progress_ms) > XFER_STALL_MS) {
+    ul_finish(-1);
+    return;
+  }
+
+  switch (g_ul.state) {
+  case UL_CONNECTING:
+    if (!sock_writable_now(g_ul.sock)) {
+      return;
+    }
+    if (sock_connect_error(g_ul.sock) != 0) {
+      noticef("[error] reverse serve: connect failed");
+      /* Offer kept: a later OM2R may retry. Suppress the
+         generic failure notice in ul_finish. */
+      g_ul.is_reverse = 0;
+      ul_finish(-1);
+      return;
+    }
+    if (ul_begin_send() != 0) {
+      ul_finish(-1);
+    }
+    return;
+
+  case UL_RECV_REQ:
+    while (g_ul.req_have < (int)sizeof(g_ul.req)) {
+      int n = (int)recv(g_ul.sock, (char *)g_ul.req + g_ul.req_have,
+                        sizeof(g_ul.req) - (size_t)g_ul.req_have, 0);
+      if (n < 0 && sock_would_block()) {
+        return;
+      }
+      if (n <= 0) {
+        ul_finish(-1);
+        return;
+      }
+      g_ul.req_have += n;
+      g_ul.last_progress_ms = now_ms();
+    }
+    if (memcmp(g_ul.req, "OM2G", 4) != 0) {
+      ul_finish(-1);
+      return;
+    }
+    {
+      offer_t *o = offer_find_local(read_be32(g_ul.req + 4));
+      if (!o) {
+        ul_finish(-1);
+        return;
+      }
+      g_ul.offer = *o;
+    }
+    if (ul_begin_send() != 0) {
+      ul_finish(-1);
+    }
+    return;
+
+  case UL_SEND_HDR:
+    while (g_ul.hdr_sent < g_ul.hdr_len) {
+      int n = (int)send(g_ul.sock, (const char *)g_ul.hdr + g_ul.hdr_sent,
+                        (size_t)(g_ul.hdr_len - g_ul.hdr_sent), 0);
+      if (n < 0 && sock_would_block()) {
+        return;
+      }
+      if (n <= 0) {
+        ul_finish(-1);
+        return;
+      }
+      g_ul.hdr_sent += n;
+      g_ul.last_progress_ms = now_ms();
+    }
+    g_ul.state = UL_SEND_DATA;
+    return;
+
+  case UL_SEND_DATA:
+    while (budget > 0) {
+      if (g_ul.buf_sent >= g_ul.buf_len) {
+        uint64_t remain = g_ul.offer.size - g_ul.done;
+        size_t want;
+        if (remain == 0) {
+          if (g_ul.is_reverse) {
+            g_ul.state = UL_DRAIN;
+            g_ul.drain_deadline_ms = now_ms() + REVSERVE_EOF_WAIT_MS;
+          } else {
+            ul_finish(0);
+          }
+          return;
+        }
+        want = (remain > XFER_CHUNK) ? XFER_CHUNK : (size_t)remain;
+        g_ul.buf_len = (int)fread(g_ul.buf, 1, want, g_ul.fp);
+        g_ul.buf_sent = 0;
+        if (g_ul.buf_len == 0) {
+          ul_finish(-1); /* file shrank under us */
+          return;
         }
       }
+      {
+        int avail = g_ul.buf_len - g_ul.buf_sent;
+        int n;
+        if ((uint32_t)avail > budget) {
+          avail = (int)budget;
+        }
+        n = (int)send(g_ul.sock, (const char *)g_ul.buf + g_ul.buf_sent,
+                      (size_t)avail, 0);
+        if (n < 0 && sock_would_block()) {
+          return;
+        }
+        if (n <= 0) {
+          ul_finish(-1);
+          return;
+        }
+        g_ul.buf_sent += n;
+        g_ul.done += (uint64_t)n;
+        budget -= (uint32_t)n;
+        g_ul.last_progress_ms = now_ms();
+        report_progress(1, g_ul.done, g_ul.offer.size,
+                        &g_ul.last_reported);
+      }
     }
-    if (rc != 0) {
-      noticef("[error] reverse fetch timed out");
-    }
-    sock_close(ls);
-    return rc;
+    return;
+
+  default:
+    return;
   }
 }
-#endif /* __human68k__ */
 
-static int download_file(const offer_t *o) {
-  if (!o) return -1;
-  if (o->tcp_port == 0) {
-    return download_file_reverse(o);
-  }
-  return download_file_pull(o);
+/* Accept-side entry: a peer connected to our file server.
+   Takes ownership of the socket. */
+static void start_upload_pull(sock_t client) {
+  memset(&g_ul, 0, sizeof(g_ul));
+  g_ul.sock = client;
+  g_ul.is_reverse = 0;
+  g_ul.state = UL_RECV_REQ;
+  g_ul.last_progress_ms = now_ms();
 }
 
-#if !defined(__human68k__)
+/* Blocking drive for the host tests. */
+#ifdef OMNI_CORE_TEST_HOOKS
+static int serve_file_once(sock_t client) {
+  if (upload_active()) {
+    return -1;
+  }
+  (void)sock_set_nonblock(client);
+  start_upload_pull(client);
+  while (upload_active()) {
+    ul_step();
+    if (upload_active()) {
+#if defined(_WIN32)
+      Sleep(1);
+#else
+      struct pollfd pfd;
+      pfd.fd = (int)g_ul.sock;
+      pfd.events = POLLIN | POLLOUT;
+      pfd.revents = 0;
+      (void)poll(&pfd, 1, 10);
+#endif
+    }
+  }
+  return g_ul_last_result;
+}
+#endif /* OMNI_CORE_TEST_HOOKS */
+
 static int tcp_server_start(uint16_t tcp_port) {
   sock_t s = socket(AF_INET, SOCK_STREAM, 0);
   if (s == INVALID_SOCKET) {
@@ -1612,7 +2248,6 @@ static int tcp_server_start(uint16_t tcp_port) {
   g_tcp_listen = s;
   return 0;
 }
-#endif /* !__human68k__ */
 
 static void tcp_server_stop(void) {
   if (g_tcp_listen != INVALID_SOCKET) {
@@ -1622,54 +2257,26 @@ static void tcp_server_stop(void) {
 }
 
 static void tcp_server_poll_and_serve(void) {
-  if (g_tcp_listen == INVALID_SOCKET) {
+  struct sockaddr_in cli;
+  socklen_t cl = (socklen_t)sizeof(cli);
+  sock_t c;
+  if (g_tcp_listen == INVALID_SOCKET || upload_active()) {
+    /* One upload at a time: further connections wait in the
+       listen backlog until the current serve finishes. */
     return;
   }
-
-#if defined(__human68k__)
-  /* The X68000 build never listens: its offers are reverse-
-     fetch (port 0) and serving happens in process_revserve_reqs.
-     Nothing to do here. */
-  return;
-#elif defined(_WIN32)
-  {
-    struct sockaddr_in cli;
-    socklen_t cl = (socklen_t)sizeof(cli);
-    sock_t c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
-    if (c == INVALID_SOCKET) {
-      return;
-    }
-    noticef("[info] file connection from %s", inet_ntoa(cli.sin_addr));
-    (void)sock_set_block(c); /* Winsock accept() inherits non-blocking */
-    (void)serve_file_once(c);
-    sock_close(c);
+  c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
+  if (c == INVALID_SOCKET) {
+    return;
   }
-#else
-  /* The listen socket is non-blocking, but poll() tells us a
-     connection is really pending before we call accept(). */
-  {
-    struct pollfd pfd;
-    pfd.fd = (int)g_tcp_listen;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) {
-      return;
-    }
-  }
-  {
-    struct sockaddr_in cli;
-    socklen_t cl = (socklen_t)sizeof(cli);
-    sock_t c = accept(g_tcp_listen, (struct sockaddr *)&cli, &cl);
-    if (c == INVALID_SOCKET) {
-      return;
-    }
-    noticef("[info] file connection from %s", inet_ntoa(cli.sin_addr));
-    (void)sock_set_block(c);
-    (void)serve_file_once(c);
-    sock_close(c);
-  }
-#endif
+  noticef("[info] file connection from %s", inet_ntoa(cli.sin_addr));
+  /* Winsock accept() inherits the listener's non-blocking
+     state; POSIX accept() does not. The state machine wants
+     non-blocking either way. */
+  (void)sock_set_nonblock(c);
+  start_upload_pull(c);
 }
+#endif /* __human68k__ */
 
 /* ---------------- reverse-fetch serving (OM2R) ----------------
    A fetcher of a port-0 offer broadcasts OM2R|<id>|<ip>|<port>
@@ -1782,6 +2389,7 @@ static void revserve_reqs_clear(void) {
   memset(g_revserve_reqs, 0, sizeof(g_revserve_reqs));
 }
 
+#if defined(__human68k__)
 /* After a reverse serve, wait (bounded) for the fetcher to
    close its side before closing ours, discarding anything
    further it sends. Reason: the fetcher's FIN must reach a
@@ -1798,8 +2406,6 @@ static void revserve_reqs_clear(void) {
    the close handshake on the safe side of the driver. The
    final ACK of our own FIN still arrives after close(), but
    plain ACKs are proven harmless by every download. */
-#define REVSERVE_EOF_WAIT_MS 5000
-
 static void revserve_drain_to_eof(sock_t s) {
   uint8_t buf[256];
   uint32_t deadline = now_ms() + REVSERVE_EOF_WAIT_MS;
@@ -1827,8 +2433,8 @@ static void revserve_drain_to_eof(sock_t s) {
 
 /* Execute every queued reverse serve, in slot order. Called
    from omni_core_poll() after the receive drain. The transfer
-   blocks while it runs, like a download does; that scope is
-   the same one documented for deferred downloads. */
+   blocks while it runs (X68000 exception, see the design
+   note at the transfer section). */
 static void process_revserve_reqs(void) {
   int i;
   for (i = 0; i < MAX_REVSERVE_REQS; i++) {
@@ -1861,6 +2467,8 @@ static void process_revserve_reqs(void) {
       sock_close(s);
       continue; /* offer kept: a later OM2R may retry */
     }
+    g_blocking_xfer_active = 1;
+    g_blocking_xfer_cancel = 0;
     if (serve_send_stream(s, o) == 0) {
       noticef("[info] reverse serve complete: %s", o->name);
       o->used = 0; /* one successful serve consumes the offer */
@@ -1870,9 +2478,66 @@ static void process_revserve_reqs(void) {
     } else {
       noticef("[error] reverse serve failed: %s", o->name);
     }
+    g_blocking_xfer_active = 0;
     sock_close(s);
   }
 }
+#else
+/* Start at most one queued reverse serve (the upload slot is
+   shared with pull serves). Called from omni_core_poll()
+   after the receive drain; the transfer then advances in
+   ul_step(). A failed connect keeps the offer, so a later
+   OM2R can retry. */
+static void process_revserve_reqs(void) {
+  int i;
+  if (upload_active()) {
+    return;
+  }
+  for (i = 0; i < MAX_REVSERVE_REQS; i++) {
+    revserve_req_t req;
+    offer_t *o;
+    struct sockaddr_in addr;
+    if (!g_revserve_reqs[i].used) {
+      continue;
+    }
+    req = g_revserve_reqs[i];
+    g_revserve_reqs[i].used = 0;
+    o = offer_find_local(req.id);
+    if (!o) {
+      continue; /* not ours, or already served */
+    }
+    memset(&g_ul, 0, sizeof(g_ul));
+    g_ul.offer = *o;
+    g_ul.is_reverse = 1;
+    g_ul.sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_ul.sock == INVALID_SOCKET) {
+      return;
+    }
+    (void)sock_set_nonblock(g_ul.sock);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(req.port);
+    addr.sin_addr = req.dst;
+    noticef("[info] reverse-serving offer id=%u to %s:%u ...",
+            (unsigned)req.id, inet_ntoa(req.dst), (unsigned)req.port);
+    g_ul.last_progress_ms = now_ms();
+    if (connect(g_ul.sock, (struct sockaddr *)&addr,
+                (socklen_t)sizeof(addr)) == 0) {
+      if (ul_begin_send() != 0) {
+        ul_finish(-1);
+      }
+    } else if (sock_connect_pending()) {
+      g_ul.state = UL_CONNECTING;
+    } else {
+      noticef("[error] reverse serve: connect failed");
+      sock_close(g_ul.sock);
+      g_ul.sock = INVALID_SOCKET;
+      g_ul.state = UL_IDLE;
+    }
+    return; /* one serve at a time */
+  }
+}
+#endif
 
 /* ---------------- deferred downloads ----------------
    omni_core_get_deferred() queues a download instead of running
@@ -1906,11 +2571,10 @@ static void process_revserve_reqs(void) {
    number and cannot run until a later cycle - the deferred
    phase never recurses into itself or into omni_core_poll().
 
-   Scope boundary: this reorders the START of a download only.
-   The transfer itself is the same blocking download_file() as
-   the immediate omni_core_get(); packets arriving DURING a
-   download still wait for it to finish. A non-blocking transfer
-   state machine is future work. */
+   The transfer itself then runs through the non-blocking
+   state machine (desktop) like an immediate omni_core_get();
+   if a download is already in progress, a due request stays
+   queued until the slot frees. */
 #define MAX_DEFERRED_GETS 4
 #define DEFERRED_GET_GRACE_MS 200
 
@@ -1975,24 +2639,47 @@ static void deferred_gets_clear(void) {
   g_deferred_count = 0;
 }
 
-/* Run every due deferred download, in queue order. Called from
+/* Start due deferred downloads, in queue order. Called from
    omni_core_poll() after the receive drain. The offer is looked
    up again at execution time (the table may have changed since
-   queueing); a vanished offer completes with result -1. */
+   queueing); a vanished offer completes with result -1. On
+   desktop only one download runs at a time: a due request
+   behind an active download stays queued (the pop is undone
+   by re-queueing at the head via the count/head bookkeeping
+   below - simpler: peek first, pop only when starting). */
 static void process_deferred_gets(void) {
   deferred_get_t e;
+#if !defined(__human68k__)
+  if (download_active()) {
+    return;
+  }
+#endif
   while (deferred_get_pop_due(g_poll_seq, now_ms(), &e)) {
     offer_t *o = offer_find_remote(e.host, e.id);
-    int rc = -1;
-    if (o) {
-      rc = download_file(o);
-    } else {
+    if (!o) {
       noticef("[error] deferred download: offer id=%u no longer exists",
               (unsigned)e.id);
+      if (g_cb.on_download_complete) {
+        g_cb.on_download_complete(g_cb.ud, e.id, -1);
+      }
+      continue;
     }
-    if (g_cb.on_download_complete) {
-      g_cb.on_download_complete(g_cb.ud, e.id, rc);
+#if defined(__human68k__)
+    {
+      int rc = download_file(o);
+      if (g_cb.on_download_complete) {
+        g_cb.on_download_complete(g_cb.ud, e.id, rc);
+      }
     }
+#else
+    if (start_download(o) != 0) {
+      if (g_cb.on_download_complete) {
+        g_cb.on_download_complete(g_cb.ud, e.id, -1);
+      }
+      continue;
+    }
+    return; /* one download at a time; the rest stay queued */
+#endif
   }
 }
 
@@ -2068,6 +2755,13 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb) {
   g_msg_seq = 0;
   deferred_gets_clear();
   revserve_reqs_clear();
+#if !defined(__human68k__)
+  memset(&g_dl, 0, sizeof(g_dl));
+  g_dl.sock = INVALID_SOCKET;
+  g_dl.listen_sock = INVALID_SOCKET;
+  memset(&g_ul, 0, sizeof(g_ul));
+  g_ul.sock = INVALID_SOCKET;
+#endif
   g_poll_seq = 0;
   g_startup_resend_due_ms = 0;
   g_tcp_listen = INVALID_SOCKET;
@@ -2239,6 +2933,36 @@ void omni_core_shutdown(void) {
      is going away, and their completion callbacks never fire. */
   deferred_gets_clear();
   revserve_reqs_clear();
+#if !defined(__human68k__)
+  /* Abort in-progress transfers silently (no callbacks: the
+     frontend is going away), removing any partial download. */
+  if (g_dl.fp) {
+    fclose(g_dl.fp);
+    g_dl.fp = NULL;
+  }
+  if (g_dl.partname[0]) {
+    remove(g_dl.partname);
+    g_dl.partname[0] = '\0';
+  }
+  if (g_dl.sock != INVALID_SOCKET) {
+    sock_close(g_dl.sock);
+    g_dl.sock = INVALID_SOCKET;
+  }
+  if (g_dl.listen_sock != INVALID_SOCKET) {
+    sock_close(g_dl.listen_sock);
+    g_dl.listen_sock = INVALID_SOCKET;
+  }
+  g_dl.state = DL_IDLE;
+  if (g_ul.fp) {
+    fclose(g_ul.fp);
+    g_ul.fp = NULL;
+  }
+  if (g_ul.sock != INVALID_SOCKET) {
+    sock_close(g_ul.sock);
+    g_ul.sock = INVALID_SOCKET;
+  }
+  g_ul.state = UL_IDLE;
+#endif
   g_startup_resend_due_ms = 0;
   if (g_udp != INVALID_SOCKET) {
     sock_close(g_udp);
@@ -2408,8 +3132,17 @@ void omni_core_poll(void) {
      is both fetching and serving does the fetch first). */
   process_revserve_reqs();
 
-  /* Serve one TCP file request if present (non-X68000). */
+  /* Accept one TCP file request if present (non-X68000). */
   tcp_server_poll_and_serve();
+
+#if !defined(__human68k__)
+  /* Advance in-progress transfers by one bounded step each.
+     This runs after the UDP drain, so chat that arrived while
+     the previous step ran is delivered before more file bytes
+     move; neither step can starve the drain. */
+  dl_step();
+  ul_step();
+#endif
 }
 
 int omni_core_send_chat(const char *text) {
@@ -2524,11 +3257,49 @@ int omni_core_get(uint32_t id) {
   }
   for (i = 0; i < MAX_OFFERS; i++) {
     if (g_offers[i].used && !g_offers[i].is_local && g_offers[i].id == id) {
-      return download_file(&g_offers[i]);
+#if defined(__human68k__)
+      /* Blocking path: run to completion, then report. */
+      int rc = download_file(&g_offers[i]);
+      if (g_cb.on_download_complete) {
+        g_cb.on_download_complete(g_cb.ud, id, rc);
+      }
+      return rc;
+#else
+      if (download_active()) {
+        noticef("[error] a download is already in progress");
+        return -1;
+      }
+      return start_download(&g_offers[i]);
+#endif
     }
   }
   noticef("[error] unknown offer id=%u", (unsigned)id);
   return -1;
+}
+
+int omni_core_cancel_download(void) {
+#if defined(__human68k__)
+  if (g_blocking_xfer_active) {
+    g_blocking_xfer_cancel = 1;
+    return 0;
+  }
+  return -1;
+#else
+  if (!download_active()) {
+    return -1;
+  }
+  noticef("[info] download cancelled; partial file removed");
+  dl_finish(-1);
+  return 0;
+#endif
+}
+
+int omni_core_transfer_active(void) {
+#if defined(__human68k__)
+  return g_blocking_xfer_active;
+#else
+  return download_active() || upload_active();
+#endif
 }
 
 int omni_core_get_deferred(uint32_t id) {

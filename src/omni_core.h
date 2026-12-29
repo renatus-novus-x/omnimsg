@@ -57,17 +57,20 @@ typedef struct {
   void (*on_offer)(void *ud, const omni_offer_info *offer);
   /* A status/info/warning/error line (no trailing newline). */
   void (*on_notice)(void *ud, const char *msg);
-  /* Download progress; called repeatedly while receiving. */
+  /* Download progress; called repeatedly while receiving
+     (throttled by the core to roughly every 64 KiB). */
   void (*on_download_progress)(void *ud, uint64_t done, uint64_t total);
+  /* Upload progress; called repeatedly while serving a file
+     to a peer. May be NULL. */
+  void (*on_upload_progress)(void *ud, uint64_t done, uint64_t total);
   /* The peer table changed (join, leave, rename). */
   void (*on_peers_changed)(void *ud);
-  /* A deferred download (omni_core_get_deferred) finished;
-     result is 0 on success, -1 on failure. Fires from inside
-     omni_core_poll(), after that poll's receive drain, so any
-     chat that arrived before the download started has already
-     been delivered through on_chat. The immediate
-     omni_core_get() does NOT fire this: its caller receives
-     the result as the return value. May be NULL. */
+  /* A download finished; result is 0 on success, -1 on
+     failure (including cancellation). Fires for deferred
+     downloads and for omni_core_get() alike, from inside
+     omni_core_poll() (on X68000, where downloads still run
+     to completion inside the call that started them, it
+     fires before that call returns). May be NULL. */
   void (*on_download_complete)(void *ud, uint32_t id, int result);
   void *ud;
 } omni_callbacks;
@@ -96,11 +99,13 @@ int omni_core_init(const omni_config *cfg, const omni_callbacks *cb);
 void omni_core_shutdown(void);
 
 /* Drive the core once: run presence upkeep, drain pending UDP
-   packets, execute due deferred downloads and queued reverse
-   serves, serve one TCP connection if pending. Non-blocking
-   except that a deferred download or reverse serve whose turn
-   has come blocks for its transfer, like omni_core_get()
-   does. */
+   packets, start due deferred downloads and queued reverse
+   serves, accept one TCP file connection if pending, and
+   advance any in-progress file transfer by a bounded step.
+   Never blocks for a whole transfer on desktop platforms:
+   chat and presence keep flowing while a large file moves.
+   On X68000 transfers still run to completion inside the
+   call that starts them (see omni_core_get). */
 void omni_core_poll(void);
 
 /* Broadcast a chat message (local encoding). Returns 0 on success.
@@ -129,9 +134,27 @@ int omni_core_send_chat(const char *text);
    successful reverse serve consumes the offer. */
 int omni_core_send_offer(const char *path, uint32_t *out_id);
 
-/* Download a remote offer by id (blocking, like /get always was).
-   Returns 0 on success. */
+/* Start downloading a remote offer by id. Returns 0 when the
+   download has started, -1 when the id is unknown or another
+   download is already in progress. The transfer itself runs
+   in bounded steps from omni_core_poll(); progress arrives
+   through on_download_progress and the outcome through
+   on_download_complete. Exception: on X68000 the download
+   still runs to completion inside this call (the INETD stack
+   cannot report would-block, so a non-blocking state machine
+   cannot tell "no data yet" from a dead connection there),
+   and 0/-1 is then the transfer result. */
 int omni_core_get(uint32_t id);
+
+/* Cancel the in-progress download, if any: the connection is
+   closed, the partial file removed, and on_download_complete
+   fires with -1. Returns 0 when a download was cancelled,
+   -1 when none was in progress. */
+int omni_core_cancel_download(void);
+
+/* 1 while a download or upload is in progress. Frontends can
+   pump omni_core_poll() faster while this holds. */
+int omni_core_transfer_active(void);
 
 /* Queue a download of a remote offer by id instead of running
    it now. Returns 0 when queued, -1 when the id is unknown or
@@ -152,10 +175,9 @@ int omni_core_get(uint32_t id);
    from inside on_download_complete is safe; it runs in a later
    cycle like any other request.
 
-   Scope: the download itself still blocks the event loop once
-   it starts (same transfer code as omni_core_get), so packets
-   arriving DURING a download wait for it to finish. Making
-   transfers non-blocking is future work. */
+   If another download is already in progress when a deferred
+   request comes due, it stays queued and starts once the
+   current download finishes. */
 int omni_core_get_deferred(uint32_t id);
 
 /* Peer table (for member lists). Index 0 is this node's own

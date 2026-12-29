@@ -220,6 +220,35 @@ static inline int udp_recvfrom_nb(sock_t s,
 #endif
 }
 
+/* True when the last socket call failed only because it would
+   block (non-blocking socket, no data / no send room yet).
+   Never true on X68000: the Keisoku Giken stack reports every
+   error as EIO, so would-block cannot be distinguished there;
+   the transfer state machine that relies on this is desktop
+   only. */
+static inline int sock_would_block(void) {
+#if defined(_WIN32)
+  return WSAGetLastError() == WSAEWOULDBLOCK;
+#elif defined(__human68k__)
+  return 0;
+#else
+  return errno == EWOULDBLOCK || errno == EAGAIN;
+#endif
+}
+
+/* True when a non-blocking connect() is still in progress
+   (completion is then reported by the socket becoming
+   writable; check SO_ERROR for the outcome). */
+static inline int sock_connect_pending(void) {
+#if defined(_WIN32)
+  return WSAGetLastError() == WSAEWOULDBLOCK;
+#elif defined(__human68k__)
+  return 0;
+#else
+  return errno == EINPROGRESS;
+#endif
+}
+
 static inline const char *net_last_error_str(void) {
 #if defined(_WIN32)
   static char buf[64];

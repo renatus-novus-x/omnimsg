@@ -374,6 +374,13 @@ static void dw_progress(void *ud, uint64_t done, uint64_t total) {
   }
 }
 
+static void dw_upload_progress(void *ud, uint64_t done, uint64_t total) {
+  omni_demo *d = (omni_demo *)ud;
+  if (d->real.on_upload_progress) {
+    d->real.on_upload_progress(d->real.ud, done, total);
+  }
+}
+
 static void dw_peers(void *ud) {
   omni_demo *d = (omni_demo *)ud;
   if (d->real.on_peers_changed) {
@@ -407,6 +414,7 @@ void omni_demo_init(omni_demo *d, const omni_callbacks *real,
   d->wrap.on_offer = dw_offer;
   d->wrap.on_notice = dw_notice;
   d->wrap.on_download_progress = dw_progress;
+  d->wrap.on_upload_progress = dw_upload_progress;
   d->wrap.on_peers_changed = dw_peers;
   d->wrap.on_download_complete = dw_download_complete;
   d->wrap.ud = d;
