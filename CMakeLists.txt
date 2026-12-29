@@ -1,6 +1,35 @@
 cmake_minimum_required(VERSION 3.16)
 project(omnimsg C CXX)
 
+# Release version embedded in the Windows version resources
+# (product name/version metadata is required for SignPath code
+# signing). release.yml passes the tag without its leading "v".
+set(OMNI_VERSION "0.0.0" CACHE STRING "Release version, e.g. 0.1.5")
+string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" _omni_ver "${OMNI_VERSION}")
+if (CMAKE_MATCH_1)
+  set(OMNI_VERSION_MAJOR "${CMAKE_MATCH_1}")
+  set(OMNI_VERSION_MINOR "${CMAKE_MATCH_2}")
+  set(OMNI_VERSION_PATCH "${CMAKE_MATCH_3}")
+else()
+  set(OMNI_VERSION "0.0.0")
+  set(OMNI_VERSION_MAJOR 0)
+  set(OMNI_VERSION_MINOR 0)
+  set(OMNI_VERSION_PATCH 0)
+endif()
+
+# Generate a Windows version resource (packaging/windows/version.rc.in)
+# for a target. The GUI variant also embeds the application icon,
+# replacing the former hand-written omnimsg-gui.rc.
+function(omni_add_windows_resource target file_name internal_name description icon_line)
+  set(OMNI_RC_FILE_NAME "${file_name}")
+  set(OMNI_RC_INTERNAL_NAME "${internal_name}")
+  set(OMNI_RC_FILE_DESCRIPTION "${description}")
+  set(OMNI_RC_ICON_LINE "${icon_line}")
+  set(_rc "${CMAKE_CURRENT_BINARY_DIR}/${target}-version.rc")
+  configure_file(packaging/windows/version.rc.in "${_rc}" @ONLY)
+  target_sources(${target} PRIVATE "${_rc}")
+endfunction()
+
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 11)
@@ -24,6 +53,8 @@ if (WIN32)
   target_link_libraries(omni_core ws2_32 iphlpapi)
   target_compile_definitions(omnimsg PRIVATE _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS)
   target_compile_definitions(omni_core PRIVATE _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS)
+  omni_add_windows_resource(omnimsg "omnimsg.exe" "omnimsg"
+    "Omni Messenger (console)" "")
 endif()
 
 if (APPLE)
@@ -64,8 +95,11 @@ if (OMNI_GUI)
     target_link_libraries(omnimsg-gui omni_core ${omni_fltk_libraries})
     target_include_directories(omnimsg-gui PRIVATE ${FLTK_INCLUDE_DIR})
     if (WIN32)
-      # Embed the application icon (assets/omnimsg.ico) as the exe icon.
-      target_sources(omnimsg-gui PRIVATE omnimsg-gui.rc)
+      # Embed the application icon (assets/omnimsg.ico) and the
+      # version resource in the exe.
+      omni_add_windows_resource(omnimsg-gui "omnimsg-gui.exe" "omnimsg-gui"
+        "Omni Messenger (GUI)"
+        "IDI_ICON1 ICON \"${CMAKE_CURRENT_SOURCE_DIR}/assets/omnimsg.ico\"")
       target_link_libraries(omnimsg-gui ws2_32 iphlpapi comctl32)
     endif()
     if (APPLE)
