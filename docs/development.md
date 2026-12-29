@@ -3178,3 +3178,49 @@ SX/NetBSD receive display, real X68000 hardware,
 Gatekeeper dialog on quarantined download, Apple Silicon
 execution. The release-verify/v0.1.5 branch is kept,
 following the v0.1.0/v0.1.4 precedent.
+
+## 2026-12-29 - MIT license and SignPath signing preparation
+
+User report: on Windows 11 with Smart App Control enabled, the
+unsigned Windows binaries are blocked with no "run anyway" path
+(Smart App Control checks cloud reputation and code signature
+only; the LAN broadcast behaviour is irrelevant). The user chose
+the SignPath Foundation free OSS signing route and the MIT
+license.
+
+Prepared (application itself needs the maintainer's account and
+MFA, not submitted):
+
+- LICENSE (MIT, copyright renatus-novus-x). README.md and
+  README.en.md gained License and Code signing policy sections
+  (exact SignPath attribution, sole-maintainer roles, privacy
+  statement) and a Smart App Control note in the download
+  section (current releases unsigned; disabling Smart App
+  Control is irreversible and not recommended).
+- Windows version resources: packaging/windows/version.rc.in
+  generated per target from CMake (OMNI_VERSION from the tag in
+  release.yml), embedding product name "Omni Messenger" and
+  product version in both executables, as SignPath artifact
+  configurations must enforce those metadata attributes. The
+  GUI icon moved into the generated resource; omnimsg-gui.rc
+  was removed. Verified with MinGW windres locally; MSVC build
+  is covered by CI.
+- release.yml: gated SignPath signing steps in the windows job
+  (signpath/github-action-submit-signing-request@v3, project
+  slug omnimsg, policy release-signing, artifact configuration
+  windows-executables, version parameter). Skipped until the
+  SIGNPATH_ORG_ID variable and SIGNPATH_API_TOKEN secret exist,
+  and only on real releases (tag/manual), never on
+  release-verify rehearsals, because every signing request
+  needs manual approval. Signed executables replace unsigned
+  ones in the zip when present; a signing failure fails the job
+  rather than silently shipping unsigned.
+- docs/signpath-application.md: eligibility map against
+  https://signpath.org/terms.html, application draft, and the
+  maintainer's step-by-step actions. Main risk recorded there:
+  project reputation evidence is weak (1 star, about 45 total
+  release downloads, no third-party coverage found), and
+  SignPath explicitly requires verifiable reputation for
+  executable programs, so rejection is a real possibility.
+  MFA status and single-maintainer role acceptance are also
+  unconfirmed.
